@@ -1,0 +1,975 @@
+#!/usr/bin/env python3
+"""
+
+
+
+import os
+import warnings
+from datetime import datetime, timezone, timedelta
+from math import radians, sin, cos, sqrt, atan2
+
+import numpy as np
+import pandas as pd
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+from matplotlib.collections import LineCollection
+from matplotlib.colors import Normalize
+from matplotlib.lines import Line2D
+from mpl_toolkits.axes_grid1 import make_axes_locatable
+from scipy.spatial import cKDTree
+
+try:
+    from adjustText import adjust_text
+    HAS_ADJUST_TEXT = True
+except ImportError:
+    HAS_ADJUST_TEXT = False
+
+import networkx as nx
+
+warnings.filterwarnings("ignore")
+
+
+# =============================================================================
+# CONFIGURATION
+# =============================================================================
+KST = timezone(timedelta(hours=9))
+
+INPUT_DIR     = "/gpfs/home/s258630/R/Node and edge/input"
+OUTPUT_DIR    = "/gpfs/home/s258630/R/Node and edge/output/figures"
+FLOWLINE_FILE = "full_hu4_1401_with_coords.csv"
+DAM_FILE      = "NID_dams_hu4_1401.csv"
+DAM_FILE_ALT  = "nid_dams_all.csv"
+DPI           = 300
+SHOW_FIGURE   = True
+
+# ── Ecological parameters (must match manuscript Methods) ──────────────
+COLDWATER_THRESHOLD   = 20.0
+THERMAL_URGENCY_LOW   = 18.0
+THERMAL_URGENCY_HIGH  = 20.0
+TEMP_LAPSE_RATE       = 6.5e-3
+BASE_TEMP_AT_1500M    = 18.0
+TEMP_CLIP_MIN         = 2.0
+TEMP_CLIP_MAX         = 30.0
+
+# ── Barrier parameters ────────────────────────────────────────────────
+SLOPE_BARRIER_THRESHOLD = 0.08
+DAM_SNAP_RADIUS_KM      = 1.0
+DAM_SNAP_K_NEIGHBORS    = 8
+DAM_HEIGHT_PRIORITY     = ["nid_height", "dam_height", "hydraulic_height"]
+
+# ── Manuscript constants ───────────────────────────────────────────────
+EXPECTED_DAM_COUNT     = 267
+TOP_N_PRIORITIES       = 20
+TOP_N_LABELS           = 5
+NATURAL_BARRIER_SAMPLE = 500
+
+MIN_COORD_COVERAGE = 0.90
+MIN_ELEV_COVERAGE  = 0.80
+
+# ── Global font sizes (mirrors Figure 1 / Figure 2) ───────────────────
+FS_TITLE     = 24   # panel label "(A)" / "(B)"
+FS_AXIS      = 20   # axis labels
+FS_TICK      = 17   # tick labels
+FS_LEGEND    = 15   # legend text
+FS_ANNOT     = 14   # in-panel annotation / stats boxes
+FS_CBAR      = 18   # colorbar label
+FS_BADGE     = 13   # rank badge numbers on map
+FS_TBL_HDR   = 13   # table header text
+FS_TBL_TOP5  = 13   # table rows: top-5 (bold)
+FS_TBL_REST  = 12   # table rows: rank 6–20
+FS_TBL_FOOT  = 11   # table footnote
+
+
+# =============================================================================
+# HELPER FUNCTIONS
+# =============================================================================
+def resolve_column(df, canonical, aliases=None):
+    cols_lower = {c.strip().strip("\ufeff").lower(): c for c in df.columns}
+    if canonical.lower() in cols_lower:
+        return cols_lower[canonical.lower()]
+    for alias in (aliases or []):
+        if alias.lower() in cols_lower:
+            return cols_lower[alias.lower()]
+    return None
+
+
+def resolve_columns(df, mapping):
+    return {k: resolve_column(df, k, v) for k, v in mapping.items()}
+
+
+def rename_resolved(df, resolved):
+    rename_map = {actual: canonical
+                  for canonical, actual in resolved.items()
+                  if actual is not None and actual != canonical}
+    return df.rename(columns=rename_map)
+
+
+def estimate_stream_temperature(elevation_m, drainage_area_km2):
+    return (
+        BASE_TEMP_AT_1500M
+        - TEMP_LAPSE_RATE * (elevation_m - 1500.0)
+        + 1.5 * np.log10(drainage_area_km2 + 1.0)
+    )
+
+
+def haversine_km(lon1, lat1, lon2, lat2):
+    R = 6371.0088
+    phi1, phi2 = radians(lat1), radians(lat2)
+    dphi = radians(lat2 - lat1)
+    dlam = radians(lon2 - lon1)
+    a = sin(dphi / 2) ** 2 + cos(phi1) * cos(phi2) * sin(dlam / 2) ** 2
+    return 2 * R * atan2(sqrt(a), sqrt(1 - a))
+
+
+def compute_passability_from_height(height_ft):
+    if pd.isna(height_ft) or height_ft <= 0:
+        return np.nan
+    height_m = height_ft * 0.3048
+    if height_m < 4.5:
+        return 0.5
+    elif height_m < 15:
+        return 0.3
+    else:
+        return 0.1
+
+
+def resolve_dam_height(row):
+    for col in DAM_HEIGHT_PRIORITY:
+        val = row.get(col, np.nan)
+        if pd.notna(val) and val > 0:
+            return float(val)
+    return np.nan
+
+
+def qa_report(label, series, total):
+    if series is None or (isinstance(series, pd.Series) and series.empty):
+        print(f"    {label:<25s}: {'(column absent)':>8s}")
+        return
+    valid = series.notna().sum()
+    pct   = 100 * valid / total if total > 0 else 0
+    print(f"    {label:<25s}: {valid:>8,} / {total:,}  ({pct:5.1f}% valid)")
+
+
+def save_figure(fig, base_name):
+    png_path = os.path.join(OUTPUT_DIR, base_name + ".png")
+    pdf_path = os.path.join(OUTPUT_DIR, base_name + ".pdf")
+    try:
+        fig.savefig(png_path, dpi=DPI, bbox_inches="tight", facecolor="white")
+        fig.savefig(pdf_path,           bbox_inches="tight", facecolor="white")
+        print(f"  ✅ Saved  PNG: {png_path}")
+        print(f"           PDF: {pdf_path}")
+    except Exception as exc:
+        print(f"  ⚠ Could not save {base_name}: {exc}")
+
+
+# =============================================================================
+# MAIN
+# =============================================================================
+def main():
+    FLOWLINE_PATH = os.path.join(INPUT_DIR, FLOWLINE_FILE)
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+    print("=" * 70)
+    print("FIGURE 3 (SEPARATE PANELS): Barrier Distribution & Restoration")
+    print("Upper Colorado River Basin (HUC4 1401)")
+    print("=" * 70)
+    print(f"Time: {datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S KST')}")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 1: LOAD & VALIDATE FLOWLINE DATA
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[1/6] Loading stream network data...")
+
+    if not os.path.isfile(FLOWLINE_PATH):
+        raise FileNotFoundError(f"Flowline file not found: {FLOWLINE_PATH}")
+
+    edges_df = pd.read_csv(FLOWLINE_PATH, encoding="utf-8-sig")
+
+    col_map = {
+        "fromnode":   ["FromNode", "FROMNODE", "from_node", "FROM_NODE"],
+        "tonode":     ["ToNode",   "TONODE",   "to_node",   "TO_NODE"],
+        "start_lon":  ["Start_Lon", "START_LON", "startlon", "from_lon"],
+        "start_lat":  ["Start_Lat", "START_LAT", "startlat", "from_lat"],
+        "end_lon":    ["End_Lon",   "END_LON",   "endlon",   "to_lon"],
+        "end_lat":    ["End_Lat",   "END_LAT",   "endlat",   "to_lat"],
+        "lengthkm":   ["LengthKM", "LENGTHKM", "length_km", "LengthKm"],
+        "totdasqkm":  ["TotDASqKm", "TOTDASQKM", "tot_da_sq_km"],
+        "maxelevsmo": ["MaxElevSmo", "MAXELEVSMO", "max_elev_smo",
+                       "MaxElevSmooth", "MAXELEVRAW"],
+        "minelevsmo": ["MinElevSmo", "MINELEVSMO", "min_elev_smo",
+                       "MinElevSmooth", "MINELEVRAW"],
+        "slope":      ["Slope", "SLOPE"],
+        "streamorde": ["StreamOrde", "STREAMORDE", "stream_order", "StreamOrder"],
+    }
+
+    resolved = resolve_columns(edges_df, col_map)
+    edges_df = rename_resolved(edges_df, resolved)
+
+    print("\n  Column resolution:")
+    missing_critical = []
+    for canonical, actual in resolved.items():
+        status = f"→ '{actual}'" if actual else "✗ NOT FOUND"
+        print(f"    {canonical:<15s} {status}")
+        if actual is None and canonical in ("fromnode", "tonode"):
+            missing_critical.append(canonical)
+
+    if missing_critical:
+        raise KeyError(f"Cannot find required column(s): {missing_critical}")
+
+    edges_df = edges_df.dropna(subset=["fromnode", "tonode"])
+    edges_df["fromnode"] = edges_df["fromnode"].astype(int)
+    edges_df["tonode"]   = edges_df["tonode"].astype(int)
+    n_total    = len(edges_df)
+    coord_cols = ["start_lon", "start_lat", "end_lon", "end_lat"]
+    print(f"\n  Loaded {n_total:,} flowlines")
+
+    if "slope" in edges_df.columns:
+        edges_df.loc[(edges_df["slope"] < 0) | (edges_df["slope"] > 1), "slope"] = np.nan
+    if "totdasqkm" in edges_df.columns:
+        edges_df.loc[edges_df["totdasqkm"] < 0, "totdasqkm"] = np.nan
+    for elev_col in ("maxelevsmo", "minelevsmo"):
+        if elev_col in edges_df.columns:
+            edges_df[elev_col] = edges_df[elev_col] / 100.0
+            edges_df.loc[edges_df[elev_col] < 0, elev_col] = np.nan
+
+    print("\n  Data completeness:")
+    for col in ["start_lon", "end_lon", "maxelevsmo", "minelevsmo",
+                "totdasqkm", "slope", "streamorde"]:
+        qa_report(col, edges_df.get(col), n_total)
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 2: ESTIMATE STREAM TEMPERATURES
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[2/6] Estimating stream temperatures...")
+
+    edges_df["mean_elev_m"] = np.nan
+    if "maxelevsmo" in edges_df.columns and "minelevsmo" in edges_df.columns:
+        edges_df["mean_elev_m"] = (
+            edges_df["maxelevsmo"] + edges_df["minelevsmo"]
+        ) / 2.0
+    if "totdasqkm" not in edges_df.columns:
+        edges_df["totdasqkm"] = np.nan
+
+    temp_mask    = edges_df["mean_elev_m"].notna() & edges_df["totdasqkm"].notna()
+    n_computable = temp_mask.sum()
+
+    edges_df["temperature"] = np.nan
+    edges_df.loc[temp_mask, "temperature"] = estimate_stream_temperature(
+        edges_df.loc[temp_mask, "mean_elev_m"].values,
+        edges_df.loc[temp_mask, "totdasqkm"].values,
+    )
+
+    raw_temps    = edges_df.loc[temp_mask, "temperature"]
+    n_clipped_lo = (raw_temps < TEMP_CLIP_MIN).sum()
+    n_clipped_hi = (raw_temps > TEMP_CLIP_MAX).sum()
+    edges_df["temperature"] = edges_df["temperature"].clip(TEMP_CLIP_MIN, TEMP_CLIP_MAX)
+
+    if n_clipped_lo + n_clipped_hi > 0:
+        print(f"  ⚠ Clipped {n_clipped_lo} below {TEMP_CLIP_MIN}°C, "
+              f"{n_clipped_hi} above {TEMP_CLIP_MAX}°C")
+    print(f"  Computed for {n_computable:,} / {n_total:,} edges")
+
+    has_temp   = edges_df["temperature"].notna()
+    from_temps = edges_df.loc[has_temp, ["fromnode", "temperature"]]
+    to_temps   = edges_df.loc[has_temp, ["tonode", "temperature"]].rename(
+        columns={"tonode": "fromnode"})
+    node_temp_avg = (
+        pd.concat([from_temps, to_temps], ignore_index=True)
+        .groupby("fromnode")["temperature"].mean().to_dict()
+    )
+    coldwater_nodes = {n for n, t in node_temp_avg.items()
+                       if t <= COLDWATER_THRESHOLD}
+    print(f"  Nodes with temperature: {len(node_temp_avg):,}")
+    print(f"  Coldwater nodes (≤{COLDWATER_THRESHOLD}°C): {len(coldwater_nodes):,}")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 3: BUILD GRAPH & FIND MAIN COMPONENT
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[3/6] Building stream network graph...")
+
+    G = nx.DiGraph()
+    node_coords = {}
+
+    from_valid = edges_df[["fromnode", "start_lon", "start_lat"]].dropna()
+    for nid, lon, lat in zip(from_valid["fromnode"].astype(int),
+                             from_valid["start_lon"], from_valid["start_lat"]):
+        node_coords[nid] = (lon, lat)
+    to_valid = edges_df[["tonode", "end_lon", "end_lat"]].dropna()
+    for nid, lon, lat in zip(to_valid["tonode"].astype(int),
+                             to_valid["end_lon"], to_valid["end_lat"]):
+        node_coords[nid] = (lon, lat)
+
+    has_coords = edges_df[coord_cols].notna().all(axis=1)
+    coord_df   = edges_df.loc[has_coords,
+                               ["fromnode", "tonode"] + coord_cols].copy()
+    coord_df["mid_lon"] = (coord_df["start_lon"] + coord_df["end_lon"]) / 2
+    coord_df["mid_lat"] = (coord_df["start_lat"] + coord_df["end_lat"]) / 2
+    edge_coords = list(zip(
+        coord_df["mid_lon"], coord_df["mid_lat"],
+        coord_df["fromnode"].astype(int), coord_df["tonode"].astype(int)
+    ))
+
+    for fn, tn in zip(edges_df["fromnode"], edges_df["tonode"]):
+        G.add_edge(fn, tn)
+
+    edge_slopes = {}
+    if "slope" in edges_df.columns:
+        slope_valid = edges_df[["fromnode", "tonode", "slope"]].dropna(
+            subset=["slope"])
+        for fn, tn, sl in zip(slope_valid["fromnode"],
+                              slope_valid["tonode"], slope_valid["slope"]):
+            edge_slopes[(fn, tn)] = sl
+
+    largest_cc = max(nx.weakly_connected_components(G), key=len)
+    G_main     = G.subgraph(largest_cc).copy()
+    G_rev      = G_main.reverse()
+
+    lons_all = [c[0] for c in node_coords.values()]
+    lats_all = [c[1] for c in node_coords.values()]
+    BBOX = dict(west=min(lons_all), east=max(lons_all),
+                south=min(lats_all), north=max(lats_all))
+
+    # Report basin shape and the geographic aspect ratio Panel A will use.
+    # For HUC4 1401 this should be ~1.30 (≈40°N).
+    _mean_lat_A = 0.5 * (BBOX["south"] + BBOX["north"])
+    _aspect_A   = 1.0 / np.cos(np.radians(_mean_lat_A))
+    print(f"  BBOX  lon: {BBOX['west']:.3f} – {BBOX['east']:.3f}   "
+          f"lat: {BBOX['south']:.3f} – {BBOX['north']:.3f}")
+    print(f"  Mean lat: {_mean_lat_A:.3f}°   →   Panel A aspect = {_aspect_A:.3f}")
+
+    print(f"  Graph: {G.number_of_nodes():,} nodes, {G.number_of_edges():,} edges")
+    print(f"  Main component: {len(largest_cc):,} nodes "
+          f"({100*len(largest_cc)/G.number_of_nodes():.1f}%)")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 4: LOAD NID DAMS & SNAP TO NETWORK
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[4/6] Loading NID dam data & snapping to network...")
+
+    dam_search_paths = [
+        os.path.join(INPUT_DIR, DAM_FILE),
+        os.path.join(INPUT_DIR, DAM_FILE_ALT),
+        os.path.join(os.path.dirname(INPUT_DIR), DAM_FILE),
+        os.path.join(os.path.dirname(INPUT_DIR), DAM_FILE_ALT),
+    ]
+    dam_path_found = next((p for p in dam_search_paths if os.path.isfile(p)), None)
+    if dam_path_found is None:
+        raise FileNotFoundError(
+            "No NID dam file found. Searched:\n"
+            + "\n".join(f"  {p}" for p in dam_search_paths)
+        )
+    print(f"  Found: {dam_path_found}")
+
+    dams_df = pd.read_csv(dam_path_found, encoding="latin-1")
+    dams_df.columns = [c.strip().lower() for c in dams_df.columns]
+    if dams_df.columns.duplicated().any():
+        dams_df = dams_df.loc[:, ~dams_df.columns.duplicated(keep="first")]
+    dams_df = dams_df.copy()
+
+    for col in ["latitude", "longitude"]:
+        if col in dams_df.columns:
+            dams_df[col] = pd.to_numeric(dams_df[col], errors="coerce")
+
+    using_national = ("all" in os.path.basename(dam_path_found).lower()
+                      or DAM_FILE_ALT in os.path.basename(dam_path_found).lower())
+    if using_national:
+        bbox_buf = 0.1
+        s_lim = BBOX["south"] - bbox_buf
+        n_lim = BBOX["north"] + bbox_buf
+        w_lim = BBOX["west"]  - bbox_buf
+        e_lim = BBOX["east"]  + bbox_buf
+        n_before = len(dams_df)
+        dams_df = dams_df.query(
+            "latitude  >= @s_lim and latitude  <= @n_lim and "
+            "longitude >= @w_lim and longitude <= @e_lim"
+        ).copy()
+        print(f"  Filtered national file: {n_before:,} → {len(dams_df):,} dams "
+              f"in study area")
+
+    dams_df = dams_df.dropna(subset=["latitude", "longitude"])
+    dams_df["height_ft"] = dams_df.apply(resolve_dam_height, axis=1)
+
+    n_dams        = len(dams_df)
+    n_with_height = dams_df["height_ft"].notna().sum()
+    print(f"  Loaded {n_dams} dams ({n_with_height} with valid height)")
+    if n_dams != EXPECTED_DAM_COUNT:
+        print(f"  ⚠ Expected {EXPECTED_DAM_COUNT} dams (manuscript), found {n_dams}")
+    if n_with_height > 0:
+        h = dams_df["height_ft"].dropna()
+        print(f"  Height range: {h.min():.0f} – {h.max():.0f} ft  |  "
+              f"median: {h.median():.0f} ft ({h.median()*0.3048:.1f} m)")
+
+    edge_points     = np.array([(e[0], e[1]) for e in edge_coords])
+    tree            = cKDTree(edge_points)
+    matched_dams    = []
+    unmatched_count = 0
+
+    for _, dam in dams_df.iterrows():
+        dam_lon  = dam["longitude"]
+        dam_lat  = dam["latitude"]
+        dam_ht   = dam.get("height_ft", np.nan)
+        dam_name = dam.get("name", "Unknown")
+
+        k = min(DAM_SNAP_K_NEIGHBORS, len(edge_points))
+        _, idxs = tree.query([dam_lon, dam_lat], k=k)
+        idxs    = np.atleast_1d(idxs)
+
+        best_d, best_match = float("inf"), None
+        for i in idxs:
+            e_lon, e_lat, fn, tn = edge_coords[i]
+            d_km = haversine_km(dam_lon, dam_lat, e_lon, e_lat)
+            if d_km < best_d:
+                best_d, best_match = d_km, (fn, tn)
+
+        if best_match is not None and best_d <= DAM_SNAP_RADIUS_KM:
+            passability = compute_passability_from_height(dam_ht)
+            if pd.isna(passability):
+                unmatched_count += 1
+                continue
+            matched_dams.append({
+                "from_node":    best_match[0],
+                "to_node":      best_match[1],
+                "name":         str(dam_name).strip() if pd.notna(dam_name) else "Unknown",
+                "height_ft":    dam_ht,
+                "passability":  passability,
+                "lon":          dam_lon,
+                "lat":          dam_lat,
+                "snap_dist_km": best_d,
+            })
+        else:
+            unmatched_count += 1
+
+    if matched_dams:
+        edge_best = {}
+        for i, d in enumerate(matched_dams):
+            key = (d["from_node"], d["to_node"])
+            if key not in edge_best or \
+               d["snap_dist_km"] < matched_dams[edge_best[key]]["snap_dist_km"]:
+                edge_best[key] = i
+        n_before     = len(matched_dams)
+        matched_dams = [matched_dams[i] for i in sorted(edge_best.values())]
+        n_removed    = n_before - len(matched_dams)
+        if n_removed > 0:
+            print(f"  Deduplicated: {n_before} → {len(matched_dams)} "
+                  f"({n_removed} duplicate edge assignments removed)")
+
+    snap_dists = [d["snap_dist_km"] for d in matched_dams]
+    print(f"  Dams matched: {len(matched_dams)}  |  unmatched/skipped: {unmatched_count}")
+    if snap_dists:
+        print(f"  Snap distance: median {np.median(snap_dists):.3f} km, "
+              f"max {max(snap_dists):.3f} km")
+
+    natural_barriers = []
+    for (u, v), slope in edge_slopes.items():
+        if slope > SLOPE_BARRIER_THRESHOLD:
+            mid_lon = mid_lat = np.nan
+            if u in node_coords and v in node_coords:
+                mid_lon = (node_coords[u][0] + node_coords[v][0]) / 2
+                mid_lat = (node_coords[u][1] + node_coords[v][1]) / 2
+            natural_barriers.append({
+                "from_node": u, "to_node": v,
+                "slope":     slope,
+                "passability": max(0, 1 - slope / SLOPE_BARRIER_THRESHOLD),
+                "lon": mid_lon, "lat": mid_lat,
+            })
+    print(f"  Natural slope barriers: {len(natural_barriers):,}")
+    print(f"  Total barriers: {len(matched_dams) + len(natural_barriers):,}")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 5: COMPUTE RESTORATION PRIORITY INDEX
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[5/6] Computing RPI  (RPI_i = U_i × C_i × (1−P_i) × Θ_i)...")
+
+    restoration_priorities = []
+    n_skipped = 0
+
+    for b in matched_dams:
+        u, v = b["from_node"], b["to_node"]
+        if u not in G_main.nodes() or v not in G_main.nodes():
+            n_skipped += 1
+            continue
+
+        try:
+            upstream_nodes = nx.descendants(G_rev, v)
+        except Exception:
+            upstream_nodes = set()
+        if not upstream_nodes:
+            n_skipped += 1
+            continue
+
+        Ui  = len(upstream_nodes)
+        Ci  = sum(1 for n in upstream_nodes if n in coldwater_nodes) / Ui
+        Pi  = float(b["passability"])
+        one_minus_Pi = max(0.0, min(1.0, 1.0 - Pi))
+
+        n_in_window = n_with_temp = 0
+        for n in upstream_nodes:
+            t = node_temp_avg.get(n)
+            if t is not None:
+                n_with_temp += 1
+                if THERMAL_URGENCY_LOW <= t <= THERMAL_URGENCY_HIGH:
+                    n_in_window += 1
+
+        if n_with_temp == 0:
+            print(f"  ⚠ Dam '{b['name']}': no upstream temperature data → "
+                  f"Θ = NaN, excluded from ranking")
+            n_skipped += 1
+            continue
+        Theta_i = n_in_window / n_with_temp
+
+        restoration_priorities.append({
+            "from_node":        u,
+            "to_node":          v,
+            "name":             b["name"],
+            "height_ft":        b["height_ft"],
+            "passability":      Pi,
+            "RPI":              Ui * Ci * one_minus_Pi * Theta_i,
+            "U_upstream":       Ui,
+            "C_coldwater_frac": Ci,
+            "Theta_urgency":    Theta_i,
+            "lon":              b["lon"],
+            "lat":              b["lat"],
+        })
+
+    restoration_priorities.sort(key=lambda x: x["RPI"], reverse=True)
+    print(f"  Dams analysed: {len(restoration_priorities)}")
+    if n_skipped:
+        print(f"  ⚠ {n_skipped} skipped (not in main component, no upstream, "
+              f"or no upstream temperature data)")
+
+    print(f"\n  Top {min(10, len(restoration_priorities))} restoration priorities:")
+    for i, p in enumerate(restoration_priorities[:10]):
+        name = p["name"][:25] if p["name"] else f"Dam #{i+1}"
+        ht   = f"{p['height_ft']:.0f} ft" if pd.notna(p["height_ft"]) else "N/A"
+        print(f"    #{i+1}: {name:<25s} Ht={ht:<8s} "
+              f"RPI={p['RPI']:,.0f}  U={p['U_upstream']:,}  "
+              f"C={p['C_coldwater_frac']:.2f}  Θ={p['Theta_urgency']:.3f}")
+
+    # Shared plot data
+    has_all_coords = edges_df[coord_cols].notna().all(axis=1)
+    plot_df  = edges_df.loc[has_all_coords]
+    segments = np.column_stack([
+        plot_df["start_lon"].values, plot_df["start_lat"].values,
+        plot_df["end_lon"].values,   plot_df["end_lat"].values,
+    ]).reshape(-1, 2, 2)
+    buf = 0.08
+
+    # ── Apply global rcParams ──────────────────────────────────────────
+    mpl.rcParams.update({
+        "font.family":     "sans-serif",
+        "font.size":       FS_TICK,
+        "axes.titlesize":  FS_TITLE,
+        "axes.labelsize":  FS_AXIS,
+        "xtick.labelsize": FS_TICK,
+        "ytick.labelsize": FS_TICK,
+        "legend.fontsize": FS_LEGEND,
+        "axes.linewidth":  1.2,
+        "mathtext.default": "regular",
+    })
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 6A: PANEL A — Barrier Distribution Map
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[6/6] Creating figures...")
+    print("\n  ── Panel A: Barrier distribution map ──")
+
+    fig_a, ax_map = plt.subplots(figsize=(13, 11))
+
+    lc = LineCollection(segments, colors="#9ecae1",
+                        linewidths=0.35, alpha=0.65, zorder=1)
+    ax_map.add_collection(lc)
+
+    # Natural slope barriers (sampled)
+    nat_with_coords = [b for b in natural_barriers if pd.notna(b["lon"])]
+    if nat_with_coords:
+        step       = max(1, len(nat_with_coords) // NATURAL_BARRIER_SAMPLE)
+        nat_sample = nat_with_coords[::step]
+        ax_map.scatter(
+            [b["lon"] for b in nat_sample],
+            [b["lat"] for b in nat_sample],
+            s=12, c="#e6550d", marker="o", alpha=0.40,
+            zorder=7, linewidths=0, rasterized=True,
+        )
+
+    # NID dams colored by height
+    hts_valid = []
+    if matched_dams:
+        dam_lons  = [d["lon"] for d in matched_dams]
+        dam_lats  = [d["lat"] for d in matched_dams]
+        dam_hts   = [d["height_ft"] if pd.notna(d["height_ft"]) else np.nan
+                     for d in matched_dams]
+        hts_valid = [h for h in dam_hts if not np.isnan(h)]
+        h_max     = max(hts_valid) if hts_valid else 100
+
+        sc_dam = ax_map.scatter(
+            dam_lons, dam_lats,
+            s=90, c=dam_hts, cmap="YlOrRd", marker="^",
+            edgecolors="black", linewidths=0.8, alpha=0.95,
+            zorder=10, vmin=0, vmax=h_max,
+        )
+
+        # ── Colorbar anchored to axes height ──────────────────────────
+        divider_a = make_axes_locatable(ax_map)
+        cax_a     = divider_a.append_axes("right", size="4%", pad=0.12)
+        cbar_a    = plt.colorbar(sc_dam, cax=cax_a)
+        cbar_a.set_label("Dam Height (ft)", fontsize=FS_CBAR, labelpad=10)
+        cbar_a.ax.tick_params(labelsize=FS_TICK)
+
+    ax_map.set_xlim(BBOX["west"] - buf, BBOX["east"] + buf)
+    ax_map.set_ylim(BBOX["south"] - buf, BBOX["north"] + buf)
+
+    # Geographic 1:1 aspect (equirectangular, centred on basin mean latitude).
+    # adjustable="box" shrinks the axes box rather than expanding data limits,
+    # which keeps the make_axes_locatable colorbar correctly height-matched.
+    mean_lat_A = 0.5 * (BBOX["south"] + BBOX["north"])
+    ax_map.set_aspect(1.0 / np.cos(np.radians(mean_lat_A)), adjustable="box")
+
+    ax_map.set_xlabel("Longitude", fontsize=FS_AXIS)
+    ax_map.set_ylabel("Latitude",  fontsize=FS_AXIS)
+    ax_map.set_title("(A)", fontsize=FS_TITLE, loc="left", pad=10, fontweight="bold")
+    ax_map.tick_params(labelsize=FS_TICK)
+
+    med_str = f", median {np.median(hts_valid):.0f} ft" if hts_valid else ""
+    legend_a = [
+        Line2D([0], [0], marker="^", color="w", markerfacecolor="#e6550d",
+               markeredgecolor="black", markersize=12,
+               label=f"NID dams (n = {len(matched_dams)}{med_str})"),
+        Line2D([0], [0], marker="o", color="w", markerfacecolor="#e6550d",
+               markersize=8, alpha=0.5,
+               label=(f"Natural slope barriers "
+                      f"(>{SLOPE_BARRIER_THRESHOLD*100:.0f}%; "
+                      f"n = {len(natural_barriers):,}; subset shown)")),
+        Line2D([0], [0], color="#9ecae1", linewidth=2.5,
+               label="Stream network"),
+    ]
+    ax_map.legend(
+        handles=legend_a, loc="upper left",
+        fontsize=FS_LEGEND, framealpha=0.92, edgecolor="0.5",
+        handletextpad=0.5,
+    )
+
+    fig_a.tight_layout()
+    save_figure(fig_a, "Figure3A_barrier_distribution")
+    if SHOW_FIGURE:
+        plt.show()
+    else:
+        plt.close(fig_a)
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 6B: PANEL B — Zoomed cluster map (priority points only)
+    # The map is set directly to the tight bounds of the priority cluster;
+    # no full-extent background map is shown.
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n  ── Panel B: Zoomed restoration priority map ──")
+
+    top_priorities = [p for p in restoration_priorities
+                      if pd.notna(p["lon"])][:TOP_N_PRIORITIES]
+
+    # Compute zoom bounds from actual point locations
+    zoom_pad = 0.20
+    if top_priorities:
+        tp_lons  = [p["lon"] for p in top_priorities]
+        tp_lats  = [p["lat"] for p in top_priorities]
+        tp_rpis  = [p["RPI"] for p in top_priorities]
+        max_rpi  = max(tp_rpis)
+        z_west   = min(tp_lons) - zoom_pad
+        z_east   = max(tp_lons) + zoom_pad
+        z_south  = min(tp_lats) - zoom_pad
+        z_north  = max(tp_lats) + zoom_pad
+    else:
+        z_west, z_east   = BBOX["west"],  BBOX["east"]
+        z_south, z_north = BBOX["south"], BBOX["north"]
+
+    # Mean-latitude / aspect for the ZOOM window — reused for both
+    # axes aspect (set_aspect) and badge-collision repulsion.  Hoisted
+    # outside the top_priorities branch so it's always defined.
+    lat_mid    = (z_south + z_north) / 2.0
+    aspect     = 1.0 / np.cos(np.radians(lat_mid))
+    print(f"  Zoom mean lat: {lat_mid:.3f}°   →   Panel B aspect = {aspect:.3f}")
+
+    fig_b, ax_rpi = plt.subplots(figsize=(13, 11))
+
+    # ── Stream network clipped to zoom region ─────────────────────────
+    clip_buf    = 0.10
+    seg_in_zoom = (
+        (plot_df["start_lon"] >= z_west  - clip_buf) &
+        (plot_df["start_lon"] <= z_east  + clip_buf) &
+        (plot_df["start_lat"] >= z_south - clip_buf) &
+        (plot_df["start_lat"] <= z_north + clip_buf)
+    )
+    segs_zoom = segments[seg_in_zoom.values]
+    lc2 = LineCollection(segs_zoom, colors="#2171b5",
+                         linewidths=0.6, alpha=0.50, zorder=1)
+    ax_rpi.add_collection(lc2)
+
+    if top_priorities:
+        # ── Stars ─────────────────────────────────────────────────────
+        star_sizes = [80 + 500 * (r / max_rpi) for r in tp_rpis]
+
+        sc_rpi = ax_rpi.scatter(
+            tp_lons, tp_lats,
+            s=star_sizes, c=tp_rpis, cmap="YlOrRd", marker="*",
+            edgecolors="0.15", linewidths=0.8, alpha=0.95, zorder=10,
+            vmin=0, vmax=max_rpi,
+        )
+
+        # ── Colorbar anchored to axes height ──────────────────────────
+        divider_b = make_axes_locatable(ax_rpi)
+        cax_b     = divider_b.append_axes("right", size="4%", pad=0.12)
+        cbar_rpi  = plt.colorbar(sc_rpi, cax=cax_b)
+        cbar_rpi.set_label("Restoration Priority Index (RPI)",
+                            fontsize=FS_CBAR, labelpad=10)
+        cbar_rpi.ax.tick_params(labelsize=FS_TICK)
+        cbar_rpi.outline.set_linewidth(0.8)
+
+        # ── Numbered badges with collision repulsion ───────────────────
+        # Reuses lat_mid/aspect computed above (zoom-window values).
+        x_range = z_east  - z_west
+        y_range = z_north - z_south
+        badge_r = x_range * 0.032   # ~3.2% of zoom width
+
+        bx = np.array([p["lon"] + x_range * 0.016 for p in top_priorities])
+        by = np.array([p["lat"] + y_range * 0.016 for p in top_priorities])
+        sx = np.array(tp_lons)
+        sy = np.array(tp_lats)
+
+        n_badges = len(bx)
+        min_sep  = badge_r * 2.2
+        for _iter in range(500):
+            moved = False
+            for i in range(n_badges):
+                for j in range(i + 1, n_badges):
+                    dx   = bx[i] - bx[j]
+                    dy   = (by[i] - by[j]) * aspect
+                    dist = np.hypot(dx, dy)
+                    if dist < min_sep and dist > 1e-9:
+                        nx_ = dx / dist
+                        ny_ = dy / dist
+                        push = (min_sep - dist) * 0.5
+                        bx[i] += nx_ * push;  by[i] += (ny_ * push) / aspect
+                        bx[j] -= nx_ * push;  by[j] -= (ny_ * push) / aspect
+                        moved = True
+            if not moved:
+                break
+
+        margin = badge_r * 0.5
+        bx = np.clip(bx, z_west  + margin, z_east  - margin)
+        by = np.clip(by, z_south + margin, z_north - margin)
+
+        for i, p in enumerate(top_priorities):
+            rank       = i + 1
+            is_top5    = rank <= 5
+            badge_fill = "#1a3a5c" if is_top5 else "white"
+            txt_color  = "white"   if is_top5 else "#1a3a5c"
+            badge_size = 480 if is_top5 else 360
+
+            dist_moved = np.hypot(bx[i] - sx[i], by[i] - sy[i])
+            if dist_moved > badge_r * 0.5:
+                ax_rpi.annotate(
+                    "",
+                    xy=(sx[i], sy[i]),
+                    xytext=(bx[i], by[i]),
+                    arrowprops=dict(
+                        arrowstyle="-",
+                        color="#1a3a5c", lw=1.0, alpha=0.55,
+                        shrinkA=6,
+                        shrinkB=int(np.sqrt(badge_size) * 0.52),
+                    ),
+                    zorder=13,
+                )
+            ax_rpi.scatter(bx[i], by[i], s=badge_size,
+                           c=badge_fill, edgecolors="#1a3a5c",
+                           linewidths=1.6, zorder=15)
+            ax_rpi.text(bx[i], by[i], str(rank),
+                        ha="center", va="center",
+                        fontsize=FS_BADGE, fontweight="bold",
+                        color=txt_color, zorder=16)
+
+        # ── Size legend ───────────────────────────────────────────────
+        rpi_refs  = [max_rpi * 0.15, max_rpi * 0.55, max_rpi]
+        size_refs = [80 + 500 * (r / max_rpi) for r in rpi_refs]
+        size_handles = [
+            Line2D([0], [0], marker="*", color="w",
+                   markerfacecolor="#888888", markeredgecolor="0.3",
+                   markersize=np.sqrt(s) * 0.60,
+                   label=f"RPI = {int(round(r, -1 if r > 100 else 0)):,}")
+            for s, r in zip(size_refs, rpi_refs)
+        ]
+        leg = ax_rpi.legend(
+            handles=size_handles, loc="upper right",
+            fontsize=FS_LEGEND, framealpha=0.92, edgecolor="0.5",
+            title="★ size = RPI", title_fontsize=FS_LEGEND,
+            handletextpad=0.4, labelspacing=0.5, borderpad=0.7,
+        )
+        leg.get_frame().set_linewidth(0.8)
+
+    ax_rpi.set_xlim(z_west, z_east)
+    ax_rpi.set_ylim(z_south, z_north)
+
+    # Geographic 1:1 aspect using the zoom-window mean latitude.
+    # adjustable="box" keeps the make_axes_locatable colorbar height-matched.
+    ax_rpi.set_aspect(aspect, adjustable="box")
+
+    ax_rpi.set_xlabel("Longitude", fontsize=FS_AXIS, labelpad=5)
+    ax_rpi.set_ylabel("Latitude",  fontsize=FS_AXIS, labelpad=5)
+    ax_rpi.set_title("(B)", fontsize=FS_TITLE, loc="left", pad=10, fontweight="bold")
+    ax_rpi.tick_params(labelsize=FS_TICK, direction="in", length=4, width=0.8)
+    for spine in ax_rpi.spines.values():
+        spine.set_linewidth(1.0)
+
+    fig_b.tight_layout()
+    save_figure(fig_b, "Figure3B_restoration_priorities")
+    if SHOW_FIGURE:
+        plt.show()
+    else:
+        plt.close(fig_b)
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 6C: PANEL C — Standalone restoration priority table
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n  ── Panel C: Restoration priority table ──")
+
+    def draw_priority_table(ax, top_priorities):
+        """Render the priority table onto a pre-existing axes."""
+        ax.axis("off")
+        ax.set_xlim(0, 1)
+        ax.set_ylim(0, 1)
+
+        col_labels     = ["#", "Dam Name", "Ht (ft)", "RPI", "C", "Θ"]
+        col_widths_rel = [0.05, 0.38, 0.11, 0.14, 0.10, 0.10]
+        total_w        = sum(col_widths_rel)
+
+        rows_data = []
+        for i, p in enumerate(top_priorities):
+            rank     = i + 1
+            raw_name = p["name"] if p["name"] else f"Dam {rank}"
+            name     = raw_name.strip().title() if raw_name.strip() else f"Dam {rank}"
+            if name.lower() == "nan":
+                name = f"Dam {rank}"
+            if len(name) > 26:
+                name = name[:25] + "…"
+            ht_str = f"{p['height_ft']:.0f}" if pd.notna(p["height_ft"]) else "—"
+            rows_data.append([
+                str(rank), name, ht_str,
+                f"{p['RPI']:,.0f}",
+                f"{p['C_coldwater_frac']:.2f}",
+                f"{p['Theta_urgency']:.3f}",
+            ])
+
+        n_rows = len(rows_data)
+        y_hdr  = 0.97
+        row_h  = 0.044
+
+        xpos = [0.01]
+        for w in col_widths_rel[:-1]:
+            xpos.append(xpos[-1] + w)
+
+        # Header background
+        ax.fill_between(
+            [0.005, total_w + 0.015],
+            y_hdr - row_h * 0.15,
+            y_hdr + row_h * 0.85,
+            color="#1a3a5c", alpha=1.0,
+            transform=ax.transAxes,
+        )
+        for j, (hdr, xp) in enumerate(zip(col_labels, xpos)):
+            ha     = "left" if j <= 1 else "right"
+            xp_adj = xp if j <= 1 else xp + col_widths_rel[j] - 0.005
+            ax.text(xp_adj, y_hdr + row_h * 0.18, hdr,
+                    ha=ha, va="center",
+                    fontsize=FS_TBL_HDR, fontweight="bold", color="white",
+                    transform=ax.transAxes)
+
+        # Data rows
+        for i, row in enumerate(rows_data):
+            rank  = i + 1
+            y_row = y_hdr - (i + 1) * row_h
+
+            bg_col = "#e8f0f7" if i % 2 == 0 else "white"
+            if rank <= 5:
+                bg_col = "#fff3cd"
+            ax.fill_between(
+                [0.005, total_w + 0.015],
+                y_row - row_h * 0.15,
+                y_row + row_h * 0.85,
+                color=bg_col, alpha=0.90,
+                transform=ax.transAxes,
+            )
+
+            fw = "bold"      if rank <= 5 else "normal"
+            fs = FS_TBL_TOP5 if rank <= 5 else FS_TBL_REST
+            fc = "#1a3a5c"   if rank <= 5 else "black"
+
+            for j, (val, xp) in enumerate(zip(row, xpos)):
+                ha     = "left" if j <= 1 else "right"
+                xp_adj = xp if j <= 1 else xp + col_widths_rel[j] - 0.005
+                ax.text(xp_adj, y_row + row_h * 0.18, val,
+                        ha=ha, va="center",
+                        fontsize=fs, fontweight=fw, color=fc,
+                        transform=ax.transAxes)
+
+        # Bottom border
+        y_bottom = y_hdr - (n_rows + 0.12) * row_h
+        ax.plot([0.005, total_w + 0.015], [y_bottom, y_bottom],
+                color="0.3", linewidth=1.2,
+                transform=ax.transAxes, clip_on=False)
+
+        # Footnote
+        ax.text(0.01, y_bottom - row_h * 0.7,
+                "C = coldwater fraction  |  Θ = thermal urgency  |  "
+                "Ht = dam height (ft)  |  ★ = numbered on map  |  top-5 highlighted",
+                ha="left", va="top",
+                fontsize=FS_TBL_FOOT, color="0.40", style="italic",
+                transform=ax.transAxes)
+
+    fig_c, ax_c = plt.subplots(figsize=(11, 10))
+    fig_c.patch.set_facecolor("white")
+
+    ax_c.text(
+        0.01, 0.995,
+        f"Top {len(top_priorities)} Restoration Priorities",
+        ha="left", va="top",
+        fontsize=FS_TITLE, fontweight="bold",
+        transform=ax_c.transAxes,
+    )
+    # Add "(C)" panel label in upper-left corner
+    ax_c.text(
+        0.0, 1.045, "(C)",
+        ha="left", va="bottom",
+        fontsize=FS_TITLE, fontweight="bold",
+        transform=ax_c.transAxes,
+    )
+
+    if top_priorities:
+        draw_priority_table(ax_c, top_priorities)
+
+    fig_c.tight_layout()
+    save_figure(fig_c, "Figure3C_restoration_table")
+    if SHOW_FIGURE:
+        plt.show()
+    else:
+        plt.close(fig_c)
+
+    # ─────────────────────────────────────────────────────────────────────
+    # SUMMARY
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n" + "=" * 70)
+    print("SUMMARY")
+    print("=" * 70)
+    print(f"  Flowlines loaded:        {n_total:,}")
+    print(f"  Dams loaded:             {n_dams}")
+    print(f"  Dams matched to network: {len(matched_dams)}")
+    print(f"  Natural slope barriers:  {len(natural_barriers):,}")
+    print(f"  Dams with RPI computed:  {len(restoration_priorities)}")
+    if restoration_priorities:
+        top = restoration_priorities[0]
+        print(f"  Max RPI:                 {top['RPI']:,.0f}  ({top['name']})")
+        print(f"  RPI range:               "
+              f"{restoration_priorities[-1]['RPI']:,.0f} – {top['RPI']:,.0f}")
+    print(f"  Panel A axis aspect (full basin): {_aspect_A:.3f}")
+    print(f"  Panel B axis aspect (zoom):       {aspect:.3f}")
+    print("=" * 70)
+
+
+if __name__ == "__main__":
+    main()

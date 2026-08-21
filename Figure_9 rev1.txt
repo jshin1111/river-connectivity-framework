@@ -1,0 +1,1111 @@
+#!/usr/bin/env python3
+"""
+
+
+import os
+import time
+import warnings
+from collections import defaultdict
+from datetime import datetime, timezone, timedelta
+from math import radians, sin, cos, sqrt, atan2
+
+import numpy as np
+import pandas as pd
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+from matplotlib.collections import LineCollection
+from matplotlib.colors import Normalize
+from matplotlib.lines import Line2D
+from matplotlib.patches import Polygon as MplPolygon
+from mpl_toolkits.axes_grid1 import make_axes_locatable
+from scipy.spatial import cKDTree, ConvexHull
+
+import networkx as nx
+
+warnings.filterwarnings("ignore")
+
+# =============================================================================
+# CONFIGURATION
+# =============================================================================
+KST = timezone(timedelta(hours=9))
+
+INPUT_DIR     = "/gpfs/home/s258630/R/Node and edge/input"
+OUTPUT_DIR    = "/gpfs/home/s258630/R/Node and edge/output/figures"
+FLOWLINE_FILE = "full_hu4_1401_with_coords.csv"
+DAM_FILE      = "NID_dams_hu4_1401.csv"
+DAM_FILE_ALT  = "nid_dams_all.csv"
+DPI           = 300
+SHOW_FIGURE   = True
+
+# ── Ecological parameters ──────────────────────────────────────────────
+COLDWATER_THRESHOLD  = 20.0
+OPTIMAL_TEMP_MIN     = 10.0
+OPTIMAL_TEMP_MAX     = 16.0
+TEMP_LAPSE_RATE      = 6.5e-3
+BASE_TEMP_AT_1500M   = 18.0
+TEMP_CLIP_MIN        = 2.0
+TEMP_CLIP_MAX        = 30.0
+
+# ── Barrier parameters ─────────────────────────────────────────────────
+SLOPE_BARRIER_THRESHOLD = 0.08
+DAM_SNAP_RADIUS_KM      = 1.0
+DAM_SNAP_K_NEIGHBORS    = 8
+
+# ── HCI parameters ─────────────────────────────────────────────────────
+MAX_FISH_MOVEMENT_KM   = 50.0
+DISPERSAL_SCALE_LAMBDA = 20.0
+HCI_SAMPLE_SIZE        = 5000
+
+# ── BHI weights — equal weighting (w₁ = w₂ = w₃ = 1/3) per manuscript ──
+# BHI(u) = w₁·C(u) + w₂·M(u) + w₃·D(u) for confluence nodes u.
+# Carrara et al. 2012: biodiversity in dendritic networks is driven by
+# network position, environmental heterogeneity, and branching complexity
+# acting as co-limiting factors — hence equal weighting.
+W_BHI_C = 1.0 / 3.0   # w₁: betweenness centrality
+W_BHI_M = 1.0 / 3.0   # w₂: thermal-mixing index
+W_BHI_D = 1.0 / 3.0   # w₃: confluence degree
+
+# ── Hotspot thresholds ─────────────────────────────────────────────────
+BHI_HOTSPOT_PERCENTILE = 95      # top 5% of confluences
+HCI_HOTSPOT_PERCENTILE = 90      # top 10% of HCI-sampled nodes
+HOTSPOT_DISPLAY_MAX    = 500     # visual subsample cap
+
+# ── Catchment analysis ─────────────────────────────────────────────────
+CATCHMENT_MIN_DA_KM2 = 500
+CATCHMENT_MIN_NODES  = 50
+CATCHMENT_TOP_N      = 10
+
+# ── QA ─────────────────────────────────────────────────────────────────
+EXPECTED_DAM_COUNT     = 267
+CENTRALITY_SAMPLE_SIZE = 5000
+CENTRALITY_BATCH_SIZE  = 500
+DAM_HEIGHT_PRIORITY    = ["nid_height", "dam_height", "hydraulic_height"]
+
+# ── Font sizes (mirrors Figures 1–3 — same for all panels) ───────────
+FS_TITLE  = 24   # panel label "(A)" … "(D)"
+FS_AXIS   = 20   # axis labels
+FS_TICK   = 17   # tick labels
+FS_LEGEND = 16   # legend text
+FS_CBAR   = 18   # colorbar label
+FS_ANNOT  = 15   # in-panel annotation text
+
+
+# =============================================================================
+# HELPERS
+# =============================================================================
+def progress_bar(current, total, width=40, prefix="", t0=None):
+    frac   = current / max(total, 1)
+    filled = int(width * frac)
+    bar    = "█" * filled + "░" * (width - filled)
+    eta_str = ""
+    if t0 is not None and current > 0:
+        elapsed = time.time() - t0
+        eta     = elapsed / current * (total - current)
+        eta_str = f"  ETA {eta:.0f}s"
+    print(f"\r  {prefix}|{bar}| {current:,}/{total:,} ({frac*100:.0f}%){eta_str}",
+          end="", flush=True)
+    if current >= total:
+        elapsed = time.time() - t0 if t0 else 0
+        print(f"  [{elapsed:.1f}s]")
+
+
+def resolve_column(df, canonical, aliases=None):
+    cols_lower = {c.strip().strip("\ufeff").lower(): c for c in df.columns}
+    if canonical.lower() in cols_lower:
+        return cols_lower[canonical.lower()]
+    for alias in (aliases or []):
+        if alias.lower() in cols_lower:
+            return cols_lower[alias.lower()]
+    return None
+
+
+def resolve_columns(df, mapping):
+    return {k: resolve_column(df, k, v) for k, v in mapping.items()}
+
+
+def rename_resolved(df, resolved):
+    rename_map = {actual: canonical
+                  for canonical, actual in resolved.items()
+                  if actual is not None and actual != canonical}
+    return df.rename(columns=rename_map)
+
+
+def estimate_stream_temperature(elevation_m, drainage_area_km2):
+    return (
+        BASE_TEMP_AT_1500M
+        - TEMP_LAPSE_RATE * (elevation_m - 1500.0)
+        + 1.5 * np.log10(drainage_area_km2 + 1.0)
+    )
+
+
+def haversine_km(lon1, lat1, lon2, lat2):
+    R = 6371.0088
+    phi1, phi2 = radians(lat1), radians(lat2)
+    dphi = radians(lat2 - lat1)
+    dlam = radians(lon2 - lon1)
+    a = sin(dphi/2)**2 + cos(phi1)*cos(phi2)*sin(dlam/2)**2
+    return 2 * R * atan2(sqrt(a), sqrt(1-a))
+
+
+def compute_passability_from_height(height_ft):
+    if pd.isna(height_ft) or height_ft <= 0:
+        return np.nan
+    height_m = height_ft * 0.3048
+    if height_m < 4.5:
+        return 0.5
+    elif height_m < 15:
+        return 0.3
+    else:
+        return 0.1
+
+
+def resolve_dam_height(row):
+    for col in DAM_HEIGHT_PRIORITY:
+        val = row.get(col, np.nan)
+        if pd.notna(val) and val > 0:
+            return float(val)
+    return np.nan
+
+
+def save_figure(fig, name):
+    png = os.path.join(OUTPUT_DIR, f"{name}.png")
+    pdf = os.path.join(OUTPUT_DIR, f"{name}.pdf")
+    try:
+        fig.savefig(png, dpi=DPI, bbox_inches="tight", facecolor="white")
+        fig.savefig(pdf,           bbox_inches="tight", facecolor="white")
+        print(f"  ✅ Saved: {os.path.basename(png)}  +  .pdf")
+    except Exception as e:
+        print(f"  ⚠ Save failed ({name}): {e}")
+
+
+def add_bg(ax, segments, c="#9ecae1", lw=0.3, a=0.45):
+    ax.add_collection(LineCollection(segments, colors=c, linewidths=lw,
+                                     alpha=a, zorder=1))
+
+
+def add_hulls(ax, catchment_hulls, ec="0.4", lw=0.7, a=0.5):
+    for hull_pts in catchment_hulls.values():
+        ax.add_patch(MplPolygon(hull_pts, closed=True, fill=False,
+                                edgecolor=ec, linewidth=lw,
+                                alpha=a, linestyle="--", zorder=3))
+
+
+def fmt_ax(ax, label, BBOX, buf,
+           fs_title=FS_TITLE, fs_axis=FS_AXIS, fs_tick=FS_TICK):
+    """Set axis limits, labels, and a geographic 1:1 aspect ratio.
+
+    The aspect is set to 1/cos(mean_lat) so that one degree of longitude
+    and one degree of latitude span equal physical distance on the page.
+    Without this, matplotlib's default aspect='auto' fills the figure
+    frame and visually inflates latitude (≈1.3× at 40°N), distorting
+    basin shape.
+    """
+    ax.set_xlim(BBOX["west"] - buf, BBOX["east"] + buf)
+    ax.set_ylim(BBOX["south"] - buf, BBOX["north"] + buf)
+
+    # Geographic aspect: 1 degree lat = 1 degree lon × cos(mean_lat)
+    mean_lat = 0.5 * (BBOX["south"] + BBOX["north"])
+    ax.set_aspect(1.0 / np.cos(np.radians(mean_lat)), adjustable="box")
+
+    ax.set_xlabel("Longitude", fontsize=fs_axis, labelpad=4)
+    ax.set_ylabel("Latitude",  fontsize=fs_axis, labelpad=4)
+    ax.set_title(label, fontsize=fs_title, loc="left", pad=8, fontweight="bold")
+    ax.tick_params(labelsize=fs_tick, direction="in", length=3, width=0.7)
+    for spine in ax.spines.values():
+        spine.set_linewidth(0.9)
+
+
+def attach_cbar(fig_or_ax, mappable, ax, label,
+                fs_label=FS_CBAR, fs_tick=FS_TICK,
+                size="5%", pad=0.08):
+    divider = make_axes_locatable(ax)
+    cax     = divider.append_axes("right", size=size, pad=pad)
+    cb      = plt.colorbar(mappable, cax=cax)
+    cb.set_label(label, fontsize=fs_label, labelpad=8)
+    cb.ax.tick_params(labelsize=fs_tick)
+    cb.outline.set_linewidth(0.7)
+    return cb
+
+
+def minmax_norm(raw, keys):
+    """Min–max normalise dict values to [0, 1] across the given keys."""
+    vals = [raw[k] for k in keys if k in raw]
+    if not vals:
+        return {k: 0.0 for k in keys}
+    vmin, vmax = min(vals), max(vals)
+    vrng = (vmax - vmin) if vmax > vmin else 1.0
+    return {k: (raw[k] - vmin) / vrng for k in keys if k in raw}
+
+
+# =============================================================================
+# MAIN
+# =============================================================================
+def main():
+    FLOWLINE_PATH = os.path.join(INPUT_DIR, FLOWLINE_FILE)
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+    print("=" * 70)
+    print("FIGURE 4: Biodiversity & Connectivity Hotspots  [v4-final]")
+    print("  BHI = (1/3)·C + (1/3)·M + (1/3)·D  at confluence nodes")
+    print("  Geographic aspect ratio: 1/cos(mean_lat)")
+    print("  Upper Colorado River Basin (HUC4 1401)")
+    print("=" * 70)
+    print(f"Time: {datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S KST')}")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 1: LOAD & VALIDATE FLOWLINE DATA
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[1/10] Loading stream network data...")
+    t_step = time.time()
+
+    if not os.path.isfile(FLOWLINE_PATH):
+        raise FileNotFoundError(f"Flowline file not found: {FLOWLINE_PATH}")
+
+    edges_df = pd.read_csv(FLOWLINE_PATH, encoding="utf-8-sig")
+
+    col_map = {
+        "fromnode":   ["FromNode", "FROMNODE", "from_node"],
+        "tonode":     ["ToNode", "TONODE", "to_node"],
+        "start_lon":  ["Start_Lon", "START_LON", "startlon"],
+        "start_lat":  ["Start_Lat", "START_LAT", "startlat"],
+        "end_lon":    ["End_Lon", "END_LON", "endlon"],
+        "end_lat":    ["End_Lat", "END_LAT", "endlat"],
+        "lengthkm":   ["LengthKM", "LENGTHKM", "length_km"],
+        "totdasqkm":  ["TotDASqKm", "TOTDASQKM", "tot_da_sq_km"],
+        "maxelevsmo": ["MaxElevSmo", "MAXELEVSMO", "max_elev_smo", "maxelev"],
+        "minelevsmo": ["MinElevSmo", "MINELEVSMO", "min_elev_smo", "minelev"],
+        "slope":      ["Slope", "SLOPE"],
+        "streamorde": ["StreamOrde", "STREAMORDE", "stream_order"],
+    }
+    resolved = resolve_columns(edges_df, col_map)
+    edges_df = rename_resolved(edges_df, resolved)
+
+    missing_critical = [k for k in ("fromnode", "tonode")
+                        if resolved.get(k) is None]
+    if missing_critical:
+        raise KeyError(f"Missing required columns: {missing_critical}")
+
+    edges_df = edges_df.dropna(subset=["fromnode", "tonode"])
+    edges_df["fromnode"] = edges_df["fromnode"].astype(int)
+    edges_df["tonode"]   = edges_df["tonode"].astype(int)
+    n_total = len(edges_df)
+    print(f"  Loaded {n_total:,} flowlines")
+
+    if "slope" in edges_df.columns:
+        edges_df.loc[edges_df["slope"] < 0, "slope"] = np.nan
+        edges_df.loc[edges_df["slope"] > 1, "slope"] = np.nan
+    if "totdasqkm" in edges_df.columns:
+        edges_df.loc[edges_df["totdasqkm"] < 0, "totdasqkm"] = np.nan
+    for elev_col in ("maxelevsmo", "minelevsmo"):
+        if elev_col in edges_df.columns:
+            edges_df[elev_col] = edges_df[elev_col] / 100.0
+            edges_df.loc[edges_df[elev_col] < 0, elev_col] = np.nan
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 2: STREAM TEMPERATURES
+    # ─────────────────────────────────────────────────────────────────────
+    print(f"  ✓ Step 1 done ({time.time()-t_step:.1f}s)")
+    print("\n[2/10] Estimating stream temperatures...")
+    t_step = time.time()
+
+    edges_df["mean_elev_m"] = np.nan
+    if "maxelevsmo" in edges_df.columns and "minelevsmo" in edges_df.columns:
+        edges_df["mean_elev_m"] = (
+            edges_df["maxelevsmo"] + edges_df["minelevsmo"]
+        ) / 2.0
+    if "totdasqkm" not in edges_df.columns:
+        edges_df["totdasqkm"] = np.nan
+
+    temp_mask    = edges_df["mean_elev_m"].notna() & edges_df["totdasqkm"].notna()
+    n_computable = temp_mask.sum()
+
+    edges_df["temperature"] = np.nan
+    edges_df.loc[temp_mask, "temperature"] = estimate_stream_temperature(
+        edges_df.loc[temp_mask, "mean_elev_m"].values,
+        edges_df.loc[temp_mask, "totdasqkm"].values,
+    )
+    edges_df["temperature"] = edges_df["temperature"].clip(TEMP_CLIP_MIN, TEMP_CLIP_MAX)
+    n_no_temp = n_total - n_computable
+    print(f"  Temperatures computed: {n_computable:,} / {n_total:,} edges")
+    if n_no_temp > 0:
+        print(f"  ⚠ {n_no_temp:,} edges lack elevation/DA → temperature = NaN")
+
+    has_temp   = edges_df["temperature"].notna()
+    from_temps = edges_df.loc[has_temp, ["fromnode", "temperature"]]
+    to_temps   = edges_df.loc[has_temp, ["tonode", "temperature"]].rename(
+        columns={"tonode": "fromnode"})
+    node_temp_avg  = (
+        pd.concat([from_temps, to_temps], ignore_index=True)
+        .groupby("fromnode")["temperature"].mean().to_dict()
+    )
+    coldwater_nodes = {n for n, t in node_temp_avg.items()
+                       if t <= COLDWATER_THRESHOLD}
+    print(f"  Nodes with temperature:    {len(node_temp_avg):,}")
+    print(f"  Coldwater (≤{COLDWATER_THRESHOLD}°C): {len(coldwater_nodes):,}")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 3: BUILD GRAPH  (temperature added as EDGE attribute for M(u))
+    # ─────────────────────────────────────────────────────────────────────
+    print(f"  ✓ Step 2 done ({time.time()-t_step:.1f}s)")
+    print("\n[3/10] Building stream network graph...")
+    t_step = time.time()
+
+    G = nx.DiGraph()
+    node_coords = {}
+
+    from_valid = edges_df[["fromnode", "start_lon", "start_lat"]].dropna()
+    for nid, lon, lat in zip(from_valid["fromnode"].astype(int),
+                              from_valid["start_lon"], from_valid["start_lat"]):
+        node_coords[nid] = (lon, lat)
+    to_valid = edges_df[["tonode", "end_lon", "end_lat"]].dropna()
+    for nid, lon, lat in zip(to_valid["tonode"].astype(int),
+                              to_valid["end_lon"], to_valid["end_lat"]):
+        node_coords[nid] = (lon, lat)
+
+    # Now includes temperature in the zipped attribute pass
+    n_open_pass = 0
+    for fn, tn, length, da, slope, temp in zip(
+        edges_df["fromnode"], edges_df["tonode"],
+        edges_df.get("lengthkm",    pd.Series(dtype=float)),
+        edges_df.get("totdasqkm",   pd.Series(dtype=float)),
+        edges_df.get("slope",       pd.Series(dtype=float)),
+        edges_df.get("temperature", pd.Series(dtype=float)),
+    ):
+        attrs = {"passability": 1.0}
+        if pd.notna(length) and length > 0:
+            attrs["length"] = float(length)
+        if pd.notna(da):
+            attrs["drainage_area"] = float(da)
+        if pd.notna(temp):
+            attrs["temperature"] = float(temp)   # ← needed for M(u)
+        if pd.notna(slope):
+            attrs["slope"] = float(slope)
+            if slope > SLOPE_BARRIER_THRESHOLD:
+                attrs["passability"] = max(0.0, 1.0 - slope / SLOPE_BARRIER_THRESHOLD)
+        else:
+            n_open_pass += 1
+        G.add_edge(int(fn), int(tn), **attrs)
+
+    coord_cols = ["start_lon", "start_lat", "end_lon", "end_lat"]
+    has_coords = edges_df[coord_cols].notna().all(axis=1)
+    coord_df   = edges_df.loc[has_coords, ["fromnode", "tonode"] + coord_cols].copy()
+    coord_df["mid_lon"] = (coord_df["start_lon"] + coord_df["end_lon"]) / 2
+    coord_df["mid_lat"] = (coord_df["start_lat"] + coord_df["end_lat"]) / 2
+    edge_coords = list(zip(
+        coord_df["mid_lon"], coord_df["mid_lat"],
+        coord_df["fromnode"].astype(int), coord_df["tonode"].astype(int)
+    ))
+
+    largest_cc = max(nx.weakly_connected_components(G), key=len)
+    G_main     = G.subgraph(largest_cc).copy()
+
+    lons_all = [c[0] for c in node_coords.values()]
+    lats_all = [c[1] for c in node_coords.values()]
+    BBOX = {"west": min(lons_all), "east": max(lons_all),
+            "south": min(lats_all), "north": max(lats_all)}
+    buf = 0.08
+
+    # Report geographic aspect (sanity check for the user)
+    _mean_lat = 0.5 * (BBOX["south"] + BBOX["north"])
+    _aspect   = 1.0 / np.cos(np.radians(_mean_lat))
+    print(f"  Graph: {G.number_of_nodes():,} nodes, {G.number_of_edges():,} edges")
+    print(f"  Main component: {len(largest_cc):,} nodes")
+    print(f"  BBOX  lon: {BBOX['west']:.3f} – {BBOX['east']:.3f}   "
+          f"lat: {BBOX['south']:.3f} – {BBOX['north']:.3f}")
+    print(f"  Mean lat: {_mean_lat:.3f}°   →   axis aspect = {_aspect:.3f}")
+    n_edges_with_temp = sum(1 for _, _, d in G_main.edges(data=True)
+                             if "temperature" in d)
+    print(f"  Main-component edges with temperature: {n_edges_with_temp:,}")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 4: NID DAMS
+    # ─────────────────────────────────────────────────────────────────────
+    print(f"  ✓ Step 3 done ({time.time()-t_step:.1f}s)")
+    print("\n[4/10] Loading NID dams & setting passability...")
+    t_step = time.time()
+
+    dam_search_paths = [
+        os.path.join(INPUT_DIR, DAM_FILE),
+        os.path.join(INPUT_DIR, DAM_FILE_ALT),
+        os.path.join(os.path.dirname(INPUT_DIR), DAM_FILE),
+        os.path.join(os.path.dirname(INPUT_DIR), DAM_FILE_ALT),
+    ]
+    dam_path_found = next((p for p in dam_search_paths if os.path.isfile(p)), None)
+
+    n_dam_edges = n_dam_no_height = n_dam_not_snapped = 0
+
+    if dam_path_found is None:
+        print("  ⚠ No NID dam file found — using slope barriers only")
+    else:
+        using_national = "all" in os.path.basename(dam_path_found).lower()
+        print(f"  Found: {dam_path_found}")
+        dams_df = pd.read_csv(dam_path_found, encoding="latin-1")
+        dams_df.columns = [c.strip().lower() for c in dams_df.columns]
+        if dams_df.columns.duplicated().any():
+            dams_df = dams_df.loc[:, ~dams_df.columns.duplicated(keep="first")]
+        dams_df = dams_df.copy()
+        for col in ["latitude", "longitude"]:
+            if col in dams_df.columns:
+                dams_df[col] = pd.to_numeric(dams_df[col], errors="coerce")
+
+        if using_national:
+            bbox_buf = 0.1
+            s_lim = BBOX["south"] - bbox_buf;  n_lim = BBOX["north"] + bbox_buf
+            w_lim = BBOX["west"]  - bbox_buf;  e_lim = BBOX["east"]  + bbox_buf
+            dams_df = dams_df.query(
+                "latitude >= @s_lim and latitude <= @n_lim and "
+                "longitude >= @w_lim and longitude <= @e_lim"
+            ).copy()
+
+        dams_df = dams_df.dropna(subset=["latitude", "longitude"])
+        dams_df["height_ft"] = dams_df.apply(resolve_dam_height, axis=1)
+        n_no_height = dams_df["height_ft"].isna().sum()
+        print(f"  Dams loaded: {len(dams_df)}")
+        if n_no_height:
+            print(f"  ⚠ {n_no_height} dams have no height → excluded")
+        if len(dams_df) != EXPECTED_DAM_COUNT:
+            print(f"  ⚠ QA: expected {EXPECTED_DAM_COUNT}, found {len(dams_df)}")
+
+        edge_points = np.array([(ec[0], ec[1]) for ec in edge_coords])
+        tree = cKDTree(edge_points)
+
+        for _, dam in dams_df.iterrows():
+            k = min(DAM_SNAP_K_NEIGHBORS, len(edge_points))
+            _, idxs = tree.query([dam["longitude"], dam["latitude"]], k=k)
+            idxs = np.atleast_1d(idxs)
+            best_d, best_match = float("inf"), None
+            for i in idxs:
+                ec_lon, ec_lat, fn, tn = edge_coords[i]
+                d_km = haversine_km(dam["longitude"], dam["latitude"],
+                                    ec_lon, ec_lat)
+                if d_km < best_d:
+                    best_d, best_match = d_km, (fn, tn)
+
+            if best_match and best_d <= DAM_SNAP_RADIUS_KM:
+                fn, tn   = best_match
+                dam_pass = compute_passability_from_height(dam["height_ft"])
+                if pd.isna(dam_pass):
+                    n_dam_no_height += 1;  continue
+                if G_main.has_edge(fn, tn):
+                    old_pass = G_main[fn][tn].get("passability", 1.0)
+                    G_main[fn][tn]["passability"] = min(old_pass, dam_pass)
+                    n_dam_edges += 1
+            else:
+                n_dam_not_snapped += 1
+
+        print(f"  Dam-affected edges: {n_dam_edges}")
+
+    n_barriers = sum(1 for _, _, d in G_main.edges(data=True)
+                     if d.get("passability", 1.0) < 1.0)
+    print(f"  Total reduced-passability edges: {n_barriers:,}")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 5: HABITAT QUALITY  (still needed by HCI in Step 6)
+    # ─────────────────────────────────────────────────────────────────────
+    print(f"  ✓ Step 4 done ({time.time()-t_step:.1f}s)")
+    print("\n[5/10] Computing habitat quality (binary coldwater)...")
+    t_step = time.time()
+
+    habitat_quality = {}
+    main_node_list  = list(G_main.nodes())
+    n_main_nodes    = len(main_node_list)
+    n_hq_no_temp    = 0
+
+    for ni, node in enumerate(main_node_list):
+        if ni % 5000 == 0 or ni == n_main_nodes - 1:
+            progress_bar(ni + 1, n_main_nodes, prefix="HQ ", t0=t_step)
+        temp = node_temp_avg.get(node)
+        if temp is None:
+            n_hq_no_temp += 1;  continue
+        habitat_quality[node] = 1.0 if temp <= COLDWATER_THRESHOLD else 0.0
+
+    print(f"\n  Habitat quality computed: {len(habitat_quality):,} nodes")
+    print(f"  ⚠ Nodes excluded (no temperature): {n_hq_no_temp:,}")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 6: HCI
+    # ─────────────────────────────────────────────────────────────────────
+    print(f"  ✓ Step 5 done ({time.time()-t_step:.1f}s)")
+    print("\n[6/10] Computing HCI...")
+    t_step = time.time()
+
+    main_nodes = list(G_main.nodes())
+    if len(main_nodes) > HCI_SAMPLE_SIZE:
+        rng          = np.random.RandomState(42)
+        sample_nodes = list(rng.choice(main_nodes, HCI_SAMPLE_SIZE, replace=False))
+    else:
+        sample_nodes = main_nodes
+
+    G_undirected = G_main.to_undirected()
+    HCI = {}
+    n_hci_zero_habitat = 0
+
+    for idx, source in enumerate(sample_nodes):
+        if idx % 200 == 0 or idx == len(sample_nodes) - 1:
+            progress_bar(idx + 1, len(sample_nodes), prefix="HCI ", t0=t_step)
+
+        accessible_habitat = total_habitat = 0.0
+        visited = {source: (0.0, 1.0)}
+        queue   = [(source, 0.0, 1.0)]
+
+        while queue:
+            current, dist, cum_pass = queue.pop(0)
+            h = habitat_quality.get(current)
+            if h is not None:
+                total_habitat      += h
+                accessible_habitat += h * cum_pass * np.exp(-dist / DISPERSAL_SCALE_LAMBDA)
+
+            for neighbor in G_undirected.neighbors(current):
+                if neighbor in visited:
+                    continue
+                if G_main.has_edge(current, neighbor):
+                    ed = G_main[current][neighbor]
+                elif G_main.has_edge(neighbor, current):
+                    ed = G_main[neighbor][current]
+                else:
+                    continue
+                edge_len = ed.get("length")
+                if edge_len is None:
+                    continue
+                edge_pass = ed.get("passability", 1.0)
+                new_dist  = dist + edge_len
+                new_pass  = cum_pass * edge_pass
+                if new_dist <= MAX_FISH_MOVEMENT_KM and new_pass > 0.01:
+                    visited[neighbor] = (new_dist, new_pass)
+                    queue.append((neighbor, new_dist, new_pass))
+
+        if total_habitat > 0:
+            HCI[source] = accessible_habitat / total_habitat
+        else:
+            HCI[source] = 0.0
+            n_hci_zero_habitat += 1
+
+    hci_values = list(HCI.values())
+    print(f"\n  HCI: mean={np.mean(hci_values):.4f}, "
+          f"median={np.median(hci_values):.4f}, n={len(HCI):,}")
+
+    hci_threshold         = np.percentile(hci_values, HCI_HOTSPOT_PERCENTILE)
+    connectivity_hotspots = [n for n, v in HCI.items() if v >= hci_threshold]
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 7: BHI  (3-component equal-weight, confluence nodes only)
+    #    BHI(u) = (1/3)·C(u) + (1/3)·M(u) + (1/3)·D(u)  for in-deg(u) ≥ 2
+    #      C(u) = betweenness centrality  (min–max normalised)
+    #      M(u) = std-dev of incoming edge temperatures  (min–max normalised)
+    #      D(u) = in-degree                (min–max normalised)
+    # ─────────────────────────────────────────────────────────────────────
+    print(f"\n  ✓ Step 6 done ({time.time()-t_step:.1f}s)")
+    print("\n[7/10] Computing BHI (3-component equal-weight)...")
+    print("  BHI(u) = (1/3)·C(u) + (1/3)·M(u) + (1/3)·D(u)   @ confluences")
+    t_step = time.time()
+
+    # ---- (a) Identify confluence nodes ----
+    confluence_nodes = [n for n in G_main.nodes() if G_main.in_degree(n) >= 2]
+    n_confluences    = len(confluence_nodes)
+    print(f"  Confluence nodes (in-degree ≥ 2): {n_confluences:,}")
+
+    if n_confluences == 0:
+        raise RuntimeError("No confluence nodes found — cannot compute BHI.")
+
+    # ---- (b) Betweenness centrality (batched for efficiency) ----
+    k_actual  = min(CENTRALITY_SAMPLE_SIZE, n_main_nodes)
+    n_batches = max(1, k_actual // CENTRALITY_BATCH_SIZE)
+    batch_k   = k_actual // n_batches
+    bc_accum  = defaultdict(float)
+    t_start   = time.time()
+    print(f"  Betweenness centrality: k={k_actual}, "
+          f"{n_batches} batches of ~{batch_k}")
+    for b in range(n_batches):
+        bc_batch = nx.betweenness_centrality(
+            G_main, k=batch_k, normalized=False, seed=42 + b)
+        for n, v in bc_batch.items():
+            bc_accum[n] += v
+        elapsed = time.time() - t_start
+        eta = elapsed / (b + 1) * (n_batches - b - 1)
+        print(f"    Batch {b+1}/{n_batches}  [{elapsed:.0f}s, ~{eta:.0f}s rem]")
+    betweenness = {n: v / n_batches for n, v in bc_accum.items()}
+
+    # ---- (c) Raw M(u) — std of incoming edge temperatures ----
+    # OPTION A formulation: standard deviation is the most literal reading
+    # of "temperature contrasts among converging tributaries" and scales
+    # correctly with 2, 3, or 4+ incoming edges.
+    raw_M            = {}
+    n_m_nocontrast   = 0   # confluences with < 2 incoming temps
+    for u in confluence_nodes:
+        in_temps = []
+        for pred, _, d in G_main.in_edges(u, data=True):
+            t = d.get("temperature")
+            if t is not None and not np.isnan(t):
+                in_temps.append(t)
+        if len(in_temps) >= 2:
+            raw_M[u] = float(np.std(in_temps, ddof=0))
+        else:
+            n_m_nocontrast += 1
+
+    # ---- (d) Usable confluences = those with computable M ----
+    usable_confluences = [u for u in confluence_nodes if u in raw_M]
+    n_usable           = len(usable_confluences)
+    print(f"  Confluences with computable M (≥2 incoming temps): {n_usable:,}")
+    print(f"  Confluences excluded (insufficient thermal data):   {n_m_nocontrast:,}")
+
+    if n_usable == 0:
+        raise RuntimeError("No confluences with computable thermal-mixing "
+                           "index — check Step 3 temperature attributes.")
+
+    # ---- (e) Raw C(u) and D(u) for usable confluences ----
+    raw_C = {u: betweenness.get(u, 0.0) for u in usable_confluences}
+    raw_D = {u: G_main.in_degree(u)      for u in usable_confluences}
+
+    # ---- (f) Min–max normalise each component across usable confluences ----
+    C_norm = minmax_norm(raw_C, usable_confluences)
+    M_norm = minmax_norm(raw_M, usable_confluences)
+    D_norm = minmax_norm(raw_D, usable_confluences)
+
+    print(f"  C range: {min(raw_C.values()):.4g} – {max(raw_C.values()):.4g}")
+    print(f"  M range: {min(raw_M.values()):.4g} – {max(raw_M.values()):.4g}  "
+          f"(°C std of incoming temps)")
+    print(f"  D range: {min(raw_D.values())} – {max(raw_D.values())}  (in-degree)")
+
+    # ---- (g) Compute BHI ----
+    BHI = {}
+    for u in usable_confluences:
+        BHI[u] = (W_BHI_C * C_norm[u]
+                  + W_BHI_M * M_norm[u]
+                  + W_BHI_D * D_norm[u])
+
+    bhi_values = list(BHI.values())
+    print(f"  BHI computed for {len(BHI):,} confluence nodes")
+    print(f"  BHI mean:  {np.mean(bhi_values):.4f}")
+    print(f"  BHI range: {np.min(bhi_values):.4f} – {np.max(bhi_values):.4f}")
+
+    # ---- (h) Identify BHI hotspots (top 5% OF CONFLUENCES) ----
+    bhi_threshold = np.percentile(bhi_values, BHI_HOTSPOT_PERCENTILE)
+    hotspot_nodes = [n for n, v in BHI.items() if v >= bhi_threshold]
+    print(f"  BHI hotspots (top {100-BHI_HOTSPOT_PERCENTILE:.0f}% of "
+          f"confluences): {len(hotspot_nodes):,}")
+
+    hotspot_in_cw = sum(1 for n in hotspot_nodes if n in coldwater_nodes)
+    n_hs          = max(len(hotspot_nodes), 1)
+    print(f"    in coldwater: {hotspot_in_cw:,} "
+          f"({100*hotspot_in_cw/n_hs:.1f}%)")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 8: CATCHMENT DELINEATION
+    # ─────────────────────────────────────────────────────────────────────
+    print(f"\n  ✓ Step 7 done ({time.time()-t_step:.1f}s)")
+    print("\n[8/10] Delineating sub-catchments...")
+    t_step = time.time()
+
+    node_da = {}
+    for node in G_main.nodes():
+        das = ([d["drainage_area"] for _, _, d in G_main.out_edges(node, data=True)
+                if "drainage_area" in d] +
+               [d["drainage_area"] for _, _, d in G_main.in_edges(node, data=True)
+                if "drainage_area" in d])
+        if das:
+            node_da[node] = max(das)
+
+    outlets = sorted(
+        [n for n in G_main.nodes()
+         if G_main.in_degree(n) >= 2 and node_da.get(n, 0) >= CATCHMENT_MIN_DA_KM2],
+        key=lambda n: node_da.get(n, 0), reverse=True
+    )
+
+    G_rev          = G_main.reverse()
+    node_catchment = {}
+    n_outlets = len(outlets)
+    for oi, outlet in enumerate(outlets):
+        if oi % 20 == 0 or oi == n_outlets - 1:
+            progress_bar(oi + 1, n_outlets, prefix="Catchments ", t0=t_step)
+        visited = {outlet};  queue = [outlet]
+        while queue:
+            current = queue.pop(0)
+            for pred in G_rev.neighbors(current):
+                if pred not in visited:
+                    visited.add(pred);  queue.append(pred)
+        for n in visited:
+            node_catchment[n] = outlet
+
+    catchment_nodes = defaultdict(set)
+    for n, outlet in node_catchment.items():
+        catchment_nodes[outlet].add(n)
+    valid_catchments = {o: ns for o, ns in catchment_nodes.items()
+                        if len(ns) >= CATCHMENT_MIN_NODES}
+    print(f"\n  Sub-catchments: {len(valid_catchments):,}")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 9: CATCHMENT IMPACT ANALYSIS
+    # BHI aggregation now operates over confluence-only BHI values
+    # ─────────────────────────────────────────────────────────────────────
+    print(f"  ✓ Step 8 done ({time.time()-t_step:.1f}s)")
+    print("\n[9/10] Catchment-scale impact analysis...")
+    t_step = time.time()
+
+    catchment_stats = []
+    for ci, (outlet, nodes) in enumerate(valid_catchments.items()):
+        if ci % 20 == 0 or ci == len(valid_catchments) - 1:
+            progress_bar(ci + 1, len(valid_catchments), prefix="Analysis ", t0=t_step)
+        c_bhi   = [BHI[n]  for n in nodes if n in BHI]       # confluences only
+        c_hci   = [HCI[n]  for n in nodes if n in HCI]
+        c_temps = [node_temp_avg[n] for n in nodes if n in node_temp_avg]
+        ie      = [(u, v, d) for u, v, d in G_main.edges(data=True)
+                   if u in nodes and v in nodes]
+        mean_pass    = np.mean([d.get("passability", 1.0) for _, _, d in ie]) if ie else np.nan
+        n_barriers_c = sum(1 for _, _, d in ie if d.get("passability", 1.0) < 1.0)
+        cw_frac      = (sum(1 for t in c_temps if t <= COLDWATER_THRESHOLD)
+                        / max(len(c_temps), 1))
+        n_conf_in_c  = len(c_bhi)   # confluences in this catchment
+        catchment_stats.append({
+            "outlet":           outlet,
+            "n_nodes":          len(nodes),
+            "n_confluences":    n_conf_in_c,
+            "drainage_area":    node_da.get(outlet, np.nan),
+            "mean_bhi":         np.mean(c_bhi)  if c_bhi  else np.nan,
+            "mean_hci":         np.mean(c_hci)  if c_hci  else np.nan,
+            "mean_temp":        np.mean(c_temps) if c_temps else np.nan,
+            "cw_fraction":      cw_frac,
+            "n_edges":          len(ie),
+            "barrier_edges":    n_barriers_c,
+            "mean_passability": mean_pass,
+            "n_hotspots":       sum(1 for n in nodes if n in set(hotspot_nodes)),
+            "hotspot_density":  sum(1 for n in nodes if n in set(hotspot_nodes))
+                                    / max(len(nodes), 1),
+        })
+
+    catchment_df = pd.DataFrame(catchment_stats)
+    if len(catchment_df) > 0 and catchment_df["mean_bhi"].notna().any():
+        bhi_rng  = catchment_df["mean_bhi"].max() - catchment_df["mean_bhi"].min()
+        catchment_df["bhi_norm"] = (
+            (catchment_df["mean_bhi"] - catchment_df["mean_bhi"].min())
+            / bhi_rng if bhi_rng > 0 else 0.5)
+        pass_rng = catchment_df["mean_passability"].max() - catchment_df["mean_passability"].min()
+        catchment_df["barrier_impact"] = (
+            1.0 - (catchment_df["mean_passability"] - catchment_df["mean_passability"].min())
+            / pass_rng if pass_rng > 0 else 0.0)
+
+        # CCP (multiplicative form, retained from v3)
+        # If manuscript requires equal-weight additive CCP, swap for:
+        #   catchment_df["CCP"] = (catchment_df["bhi_norm"]
+        #                        + catchment_df["barrier_impact"]
+        #                        + catchment_df["cw_fraction"]) / 3.0
+        catchment_df["CCP"] = (
+            catchment_df["bhi_norm"]
+            * (0.5 + 0.5 * catchment_df["barrier_impact"])
+            * (0.5 + 0.5 * catchment_df["cw_fraction"])
+        )
+    else:
+        catchment_df["CCP"] = np.nan
+
+    catchment_df = catchment_df.sort_values("CCP", ascending=False).reset_index(drop=True)
+    ccp_lookup   = dict(zip(catchment_df["outlet"], catchment_df["CCP"]))
+
+    csv_path = os.path.join(OUTPUT_DIR, "Figure4_catchment_analysis.csv")
+    try:
+        catchment_df.to_csv(csv_path, index=False)
+    except Exception as e:
+        print(f"  ⚠ CSV save failed: {e}")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 10: FIGURES
+    # ─────────────────────────────────────────────────────────────────────
+    print(f"\n  ✓ Step 9 done ({time.time()-t_step:.1f}s)")
+    print("\n[10/10] Creating Figure 4 panels...")
+    t_step = time.time()
+
+    mpl.rcParams.update({
+        "font.family":      "sans-serif",
+        "font.size":        FS_TICK,
+        "axes.titlesize":   FS_TITLE,
+        "axes.labelsize":   FS_AXIS,
+        "xtick.labelsize":  FS_TICK,
+        "ytick.labelsize":  FS_TICK,
+        "legend.fontsize":  FS_LEGEND,
+        "axes.linewidth":   1.2,
+        "mathtext.default": "regular",
+    })
+
+    has_all_coords = edges_df[coord_cols].notna().all(axis=1)
+    plot_df        = edges_df.loc[has_all_coords]
+    segments       = np.column_stack([
+        plot_df["start_lon"].values, plot_df["start_lat"].values,
+        plot_df["end_lon"].values,   plot_df["end_lat"].values,
+    ]).reshape(-1, 2, 2)
+
+    catchment_hulls = {}
+    for outlet, nodes in valid_catchments.items():
+        pts = [node_coords[n] for n in nodes if n in node_coords]
+        if len(pts) >= 4:
+            try:
+                arr  = np.array(pts)
+                hull = ConvexHull(arr)
+                catchment_hulls[outlet] = arr[hull.vertices]
+            except Exception:
+                pass
+    print(f"  Catchment hulls: {len(catchment_hulls)}")
+
+    rng_plot = np.random.RandomState(42)
+
+    # ─────────────────────────────────────────────────────────────────────
+    # PANEL A: BHI map  (CONFLUENCE NODES ONLY)
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n  ── Panel A: BHI map ──")
+    fig_a, ax_a = plt.subplots(figsize=(13, 11))
+
+    add_bg(ax_a, segments, c="#9ecae1", lw=0.3, a=0.45)
+
+    # Scatter size increased (s=18) because we now plot ~1000 confluences
+    # instead of ~130,000 all-network nodes
+    bhi_plot = [(node_coords[n][0], node_coords[n][1], v)
+                for n, v in BHI.items() if n in node_coords]
+    if bhi_plot:
+        bp_lons, bp_lats, bp_vals = zip(*bhi_plot)
+        sc_bhi = ax_a.scatter(
+            bp_lons, bp_lats, s=18, c=bp_vals, cmap="RdYlBu_r",
+            edgecolors="0.3", linewidths=0.3,
+            alpha=0.85, zorder=5, rasterized=True,
+            vmin=np.percentile(bp_vals, 5), vmax=np.percentile(bp_vals, 95),
+        )
+        attach_cbar(fig_a, sc_bhi, ax_a,
+                    "Biophysical Heterogeneity Index (BHI)",
+                    fs_label=FS_CBAR, fs_tick=FS_TICK, size="4%", pad=0.12)
+
+    hs_xy = [(node_coords[n][0], node_coords[n][1])
+             for n in hotspot_nodes if n in node_coords]
+    if len(hs_xy) > HOTSPOT_DISPLAY_MAX:
+        hs_xy = [hs_xy[i] for i in rng_plot.choice(len(hs_xy),
+                 HOTSPOT_DISPLAY_MAX, replace=False)]
+    if hs_xy:
+        ax_a.scatter(*zip(*hs_xy), s=65, facecolors="none",
+                     edgecolors="#b2182b", linewidths=1.3, alpha=0.85, zorder=6)
+
+    add_hulls(ax_a, catchment_hulls, lw=0.9)
+    fmt_ax(ax_a, "(A)", BBOX, buf,
+           fs_title=FS_TITLE, fs_axis=FS_AXIS, fs_tick=FS_TICK)
+
+    ax_a.legend(handles=[
+        Line2D([0], [0], marker="o", color="w", markerfacecolor="#2166ac",
+               markersize=9, label="Low BHI"),
+        Line2D([0], [0], marker="o", color="w", markerfacecolor="#b2182b",
+               markersize=9, label="High BHI"),
+        Line2D([0], [0], marker="o", color="w", markerfacecolor="none",
+               markeredgecolor="#b2182b", markeredgewidth=1.8, markersize=11,
+               label=f"Top 5% BHI  (n = {len(hotspot_nodes):,})"),
+        Line2D([0], [0], ls="--", color="0.4", lw=1.2,
+               label="Catchment boundary"),
+    ], loc="upper left", fontsize=FS_LEGEND,
+       framealpha=0.92, edgecolor="0.5", handletextpad=0.5)
+
+    fig_a.tight_layout()
+    save_figure(fig_a, "Figure4A_BHI_map")
+    plt.show() if SHOW_FIGURE else plt.close(fig_a)
+
+    # ─────────────────────────────────────────────────────────────────────
+    # PANEL B: HCI map
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n  ── Panel B: HCI map ──")
+    fig_b, ax_b = plt.subplots(figsize=(13, 11))
+
+    add_bg(ax_b, segments, c="#c6dbef", lw=0.28, a=0.42)
+
+    hci_plot = [(node_coords[n][0], node_coords[n][1], v)
+                for n, v in HCI.items() if n in node_coords]
+    if hci_plot:
+        hp_lons, hp_lats, hp_vals = zip(*hci_plot)
+        sc_hci = ax_b.scatter(
+            hp_lons, hp_lats, s=8, c=hp_vals, cmap="RdYlGn",
+            edgecolors="none", alpha=0.72, zorder=5, rasterized=True,
+            vmin=np.percentile(hp_vals, 5), vmax=np.percentile(hp_vals, 95),
+        )
+        attach_cbar(fig_b, sc_hci, ax_b,
+                    "Habitat Connectivity Index (HCI)",
+                    fs_label=FS_CBAR, fs_tick=FS_TICK, size="4%", pad=0.12)
+
+    ch_xy = [(node_coords[n][0], node_coords[n][1])
+             for n in connectivity_hotspots if n in node_coords]
+    if len(ch_xy) > HOTSPOT_DISPLAY_MAX:
+        ch_xy = [ch_xy[i] for i in rng_plot.choice(len(ch_xy),
+                 HOTSPOT_DISPLAY_MAX, replace=False)]
+    if ch_xy:
+        ax_b.scatter(*zip(*ch_xy), s=14, facecolors="none",
+                     edgecolors="#1a9850", linewidths=0.8, alpha=0.80, zorder=6)
+
+    add_hulls(ax_b, catchment_hulls, lw=0.9)
+    fmt_ax(ax_b, "(B)", BBOX, buf,
+           fs_title=FS_TITLE, fs_axis=FS_AXIS, fs_tick=FS_TICK)
+
+    ax_b.legend(handles=[
+        Line2D([0], [0], marker="o", color="w", markerfacecolor="#1a9850",
+               markersize=9, label="High HCI"),
+        Line2D([0], [0], marker="o", color="w", markerfacecolor="#d73027",
+               markersize=9, label="Low HCI"),
+        Line2D([0], [0], marker="o", color="w", markerfacecolor="none",
+               markeredgecolor="#1a9850", markeredgewidth=1.8, markersize=11,
+               label=f"HCI = 1.0  (n = {len(connectivity_hotspots):,})"),
+        Line2D([0], [0], ls="--", color="0.4", lw=1.2,
+               label="Catchment boundary"),
+    ], loc="upper left", fontsize=FS_LEGEND,
+       framealpha=0.92, edgecolor="0.5", handletextpad=0.5)
+
+    fig_b.tight_layout()
+    save_figure(fig_b, "Figure4B_HCI_map")
+    plt.show() if SHOW_FIGURE else plt.close(fig_b)
+
+    # ─────────────────────────────────────────────────────────────────────
+    # PANEL C: CCP catchments
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n  ── Panel C: CCP map ──")
+    fig_c, ax_c = plt.subplots(figsize=(13, 11))
+
+    add_bg(ax_c, segments, c="#d9d9d9", lw=0.22, a=0.35)
+
+    ccp_vals_all = [ccp_lookup.get(o, 0) for o in catchment_hulls]
+    if ccp_vals_all:
+        ccp_min  = min(ccp_vals_all);  ccp_max = max(ccp_vals_all)
+        ccp_rng  = ccp_max - ccp_min if ccp_max > ccp_min else 1.0
+        cmap_ccp = plt.cm.YlOrRd
+        for outlet in sorted(catchment_hulls, key=lambda o: ccp_lookup.get(o, 0)):
+            hull_pts = catchment_hulls[outlet]
+            nv = (ccp_lookup.get(outlet, 0) - ccp_min) / ccp_rng
+            ax_c.add_patch(MplPolygon(
+                hull_pts, closed=True, fill=True,
+                facecolor=cmap_ccp(nv), edgecolor="0.3",
+                linewidth=0.7, alpha=0.58, zorder=3))
+            rank_row = catchment_df.loc[catchment_df["outlet"] == outlet]
+            if not rank_row.empty and rank_row.index[0] < CATCHMENT_TOP_N:
+                cx, cy = hull_pts.mean(axis=0)
+                ax_c.text(cx, cy, f"#{rank_row.index[0]+1}",
+                          fontsize=FS_ANNOT, fontweight="bold",
+                          ha="center", va="center", color="0.1", zorder=15,
+                          bbox=dict(boxstyle="round,pad=0.25",
+                                    fc="white", ec="0.4", alpha=0.88, lw=0.6))
+        sm_c = plt.cm.ScalarMappable(cmap=cmap_ccp,
+                                     norm=Normalize(ccp_min, ccp_max))
+        sm_c.set_array([])
+        attach_cbar(fig_c, sm_c, ax_c,
+                    "Catchment Conservation Priority (CCP)",
+                    fs_label=FS_CBAR, fs_tick=FS_TICK, size="4%", pad=0.12)
+
+    fmt_ax(ax_c, "(C)", BBOX, buf,
+           fs_title=FS_TITLE, fs_axis=FS_AXIS, fs_tick=FS_TICK)
+
+    fig_c.tight_layout()
+    save_figure(fig_c, "Figure4C_CCP_catchments")
+    plt.show() if SHOW_FIGURE else plt.close(fig_c)
+
+    # ─────────────────────────────────────────────────────────────────────
+    # PANEL D: Inter-catchment barriers
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n  ── Panel D: Inter-catchment barrier map ──")
+
+    fn_arr = plot_df["fromnode"].astype(int).values
+    tn_arr = plot_df["tonode"].astype(int).values
+    n_segs = len(fn_arr)
+    edge_cols = np.full(n_segs, "#c6dbef", dtype=object)
+    edge_ws   = np.full(n_segs, 0.25)
+
+    t_d = time.time()
+    cross_barrier_coords = []
+    for i in range(n_segs):
+        if i % 20000 == 0 or i == n_segs - 1:
+            progress_bar(i + 1, n_segs, prefix="Edges ", t0=t_d)
+        c_fn = node_catchment.get(fn_arr[i])
+        c_tn = node_catchment.get(tn_arr[i])
+        if c_fn is not None and c_tn is not None and c_fn != c_tn:
+            pv = (G_main[fn_arr[i]][tn_arr[i]].get("passability", 1.0)
+                  if G_main.has_edge(fn_arr[i], tn_arr[i]) else 1.0)
+            if pv < 1.0:
+                edge_cols[i] = "#d62728"
+                edge_ws[i]   = 1.4
+                if fn_arr[i] in node_coords and tn_arr[i] in node_coords:
+                    mx = (node_coords[fn_arr[i]][0] + node_coords[tn_arr[i]][0]) / 2
+                    my = (node_coords[fn_arr[i]][1] + node_coords[tn_arr[i]][1]) / 2
+                    cross_barrier_coords.append((mx, my))
+            else:
+                edge_cols[i] = "#ff7f0e"
+                edge_ws[i]   = 0.7
+
+    fig_d, ax_d = plt.subplots(figsize=(13, 11))
+
+    ax_d.add_collection(LineCollection(
+        segments, colors=edge_cols.tolist(), linewidths=edge_ws.tolist(),
+        alpha=0.72, zorder=2))
+    add_hulls(ax_d, catchment_hulls, ec="0.25", lw=1.0, a=0.72)
+
+    if cross_barrier_coords:
+        bx_d, by_d = zip(*cross_barrier_coords)
+        ax_d.scatter(bx_d, by_d, s=40, c="#d62728", marker="x",
+                     linewidths=1.0, alpha=0.88, zorder=10)
+
+    sm_d = plt.cm.ScalarMappable(cmap=plt.cm.Reds, norm=Normalize(0, 1))
+    sm_d.set_array([])
+    attach_cbar(fig_d, sm_d, ax_d,
+                "Barrier passability  (0 = impassable, 1 = open)",
+                fs_label=FS_CBAR, fs_tick=FS_TICK, size="4%", pad=0.12)
+
+    fmt_ax(ax_d, "(D)", BBOX, buf,
+           fs_title=FS_TITLE, fs_axis=FS_AXIS, fs_tick=FS_TICK)
+
+    ax_d.legend(handles=[
+        Line2D([0], [0], color="#d62728", lw=2.5,
+               label=f"Cross-catchment barrier  (n = {len(cross_barrier_coords):,})"),
+        Line2D([0], [0], color="#ff7f0e", lw=1.5,
+               label="Open cross-catchment edge"),
+        Line2D([0], [0], color="#c6dbef", lw=1.2,
+               label="Within-catchment edge"),
+        Line2D([0], [0], ls="--", color="0.25", lw=1.2,
+               label="Catchment boundary"),
+    ], loc="upper left", fontsize=FS_LEGEND,
+       framealpha=0.92, edgecolor="0.5", handletextpad=0.5,
+       labelspacing=0.5)
+
+    fig_d.tight_layout()
+    save_figure(fig_d, "Figure4D_barriers")
+    plt.show() if SHOW_FIGURE else plt.close(fig_d)
+
+    # ─────────────────────────────────────────────────────────────────────
+    # SUMMARY
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n" + "=" * 70)
+    print("SUMMARY — Figure 4 v4-final  (BHI = (1/3)C + (1/3)M + (1/3)D)")
+    print("=" * 70)
+    print(f"  Main component:                {n_main_nodes:,} nodes, "
+          f"{G_main.number_of_edges():,} edges")
+    print(f"  Confluences (in-deg ≥ 2):      {n_confluences:,}")
+    print(f"  Confluences with computable M: {n_usable:,}")
+    print(f"  Confluences excluded (<2 T):   {n_m_nocontrast:,}")
+    print(f"  Total barrier edges:           {n_barriers:,}")
+    print(f"  Sub-catchments (valid):        {len(valid_catchments):,}")
+    print(f"  Coldwater nodes:               {len(coldwater_nodes):,}")
+    print(f"  BHI hotspots (top 5%):         {len(hotspot_nodes):,}")
+    print(f"  HCI hotspots (top 10%):        {len(connectivity_hotspots):,}")
+    print(f"  Cross-catchment barriers:      {len(cross_barrier_coords):,}")
+    print(f"  Axis aspect (1/cos(mean_lat)): {_aspect:.3f}")
+    print("=" * 70)
+    print(f"""
+─── MANUSCRIPT PLACEHOLDERS (Figure 4 v4-final) ───
+  BHI formula:  (1/3)·C(u) + (1/3)·M(u) + (1/3)·D(u)  [Carrara et al., 2012]
+  BHI scope:    {n_usable:,} usable confluence nodes
+  BHI mean:     {np.mean(bhi_values):.4f}
+  BHI range:    {np.min(bhi_values):.4f} – {np.max(bhi_values):.4f}
+  BHI hotspots: {len(hotspot_nodes):,}  (top 5% of confluences)
+                {hotspot_in_cw:,} in coldwater ({100*hotspot_in_cw/n_hs:.1f}%)
+
+CITATION REMINDERS:
+  ⚠ Equal weights w₁=w₂=w₃=1/3 — cite Carrara et al. 2012
+  ⚠ Thermal-mixing M(u) defined as std-dev of incoming edge temperatures
+    — disclose in Methods ("Option A"; alternatives: range, CV)
+  ⚠ BHI scope restricted to confluence nodes — state explicitly in Methods
+  ⚠ Coldwater threshold 20°C — cite e.g. Isaak et al. 2015
+  ⚠ BASE_TEMP_AT_1500M={BASE_TEMP_AT_1500M}°C — cite (Isaak et al. 2017)
+  ⚠ Passability breakpoints — cite Noonan et al. 2012, Kemp & O'Hanley 2010
+  ⚠ CCP formula still multiplicative (Step 9) — if manuscript needs
+    equal-weight additive CCP, swap in the commented alternative
+  ⚠ Geographic axis aspect = 1/cos(mean_lat) — i.e. equirectangular
+    projection centred on basin mean latitude. State in figure caption.
+""")
+    print(f"\n  ✓ Step 10 done ({time.time()-t_step:.1f}s)")
+    print("All panels saved to:", OUTPUT_DIR)
+
+
+if __name__ == "__main__":
+    main()

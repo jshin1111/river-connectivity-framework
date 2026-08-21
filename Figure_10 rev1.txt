@@ -1,0 +1,922 @@
+#!/usr/bin/env python3
+"""
+
+
+import os
+import time
+import warnings
+from collections import defaultdict
+from datetime import datetime, timezone, timedelta
+from math import radians, sin, cos, sqrt, atan2
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from matplotlib.collections import LineCollection
+from matplotlib.colors import Normalize
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch, Polygon as MplPolygon
+from scipy.spatial import cKDTree, ConvexHull
+
+import networkx as nx
+
+warnings.filterwarnings("ignore")
+
+# =============================================================================
+# CONFIGURATION
+# =============================================================================
+KST = timezone(timedelta(hours=9))
+
+INPUT_DIR     = "/gpfs/home/s258630/R/Node and edge/input"
+OUTPUT_DIR    = "/gpfs/home/s258630/R/Node and edge/output/figures"
+FLOWLINE_FILE = "full_hu4_1401_with_coords.csv"
+DAM_FILE      = "NID_dams_hu4_1401.csv"
+DAM_FILE_ALT  = "nid_dams_all.csv"
+DPI           = 300
+SHOW_FIGURE   = True
+
+COLDWATER_THRESHOLD  = 20.0
+OPTIMAL_TEMP_MIN     = 10.0
+OPTIMAL_TEMP_MAX     = 16.0
+TEMP_LAPSE_RATE      = 6.5e-3
+BASE_TEMP_AT_1500M   = 18.0
+TEMP_CLIP_MIN        = 2.0
+TEMP_CLIP_MAX        = 30.0
+
+NHI_TEMP_MU    = 13.0
+NHI_TEMP_SIGMA = 3.0
+W_T_NHI = 0.30
+W_C_NHI = 0.30
+W_H_NHI = 0.25
+W_S_NHI = 0.15
+
+NHI_EXCELLENT = 0.7
+NHI_GOOD      = 0.5
+NHI_FAIR      = 0.3
+
+SLOPE_BARRIER_THRESHOLD = 0.08
+DAM_SNAP_RADIUS_KM      = 1.0
+DAM_SNAP_K_NEIGHBORS    = 8
+DAM_HEIGHT_PRIORITY     = ["nid_height", "dam_height", "hydraulic_height"]
+
+MAX_FISH_MOVEMENT_KM   = 50.0
+DISPERSAL_SCALE_LAMBDA = 20.0
+HCI_SAMPLE_SIZE        = 5000
+
+CATCHMENT_MIN_DA_KM2 = 500
+CATCHMENT_MIN_NODES  = 50
+CATCHMENT_TOP_N      = 10
+
+EXPECTED_DAM_COUNT = 267
+
+# =============================================================================
+# FONT CONSTANTS — v6: increased for legibility
+# =============================================================================
+# Panel A  (12 × 8 in) — base sizes
+FS_LABEL   = 16    # axis labels
+FS_TITLE   = 16    # panel (A)/(B)/(C)/(D) title
+FS_TICK    = 14    # tick labels
+FS_LEGEND  = 13    # legend text
+FS_CB      = 14    # colorbar label
+FS_CB_TK   = 12    # colorbar tick labels
+FS_XTICK_D = 11    # Panel D x-tick labels
+FS_XLABEL_D = 14   # Panel D x-axis label
+
+# Panels B / C / D  (8 × 6 in) — scaled up ~×1.35 to visually match Panel A
+# when all panels are arranged at the same display width in a combined figure
+FS_LABEL_S   = 22   # axis labels
+FS_TITLE_S   = 22   # panel title
+FS_TICK_S    = 19   # tick labels
+FS_LEGEND_S  = 17   # legend text
+FS_CB_S      = 19   # colorbar label
+FS_CB_TK_S   = 16   # colorbar tick labels
+FS_XTICK_D_S = 14   # Panel D x-tick labels
+FS_XLABEL_D_S = 19  # Panel D x-axis label
+
+
+# =============================================================================
+# HELPERS
+# =============================================================================
+def progress_bar(current, total, width=40, prefix="", t0=None):
+    frac   = current / max(total, 1)
+    filled = int(width * frac)
+    bar    = "█" * filled + "░" * (width - filled)
+    eta_str = ""
+    if t0 is not None and current > 0:
+        elapsed = time.time() - t0
+        eta     = elapsed / current * (total - current)
+        eta_str = f"  ETA {eta:.0f}s"
+    print(f"\r  {prefix}|{bar}| {current:,}/{total:,} ({frac*100:.0f}%){eta_str}",
+          end="", flush=True)
+    if current >= total:
+        elapsed = time.time() - t0 if t0 else 0
+        print(f"  [{elapsed:.1f}s]")
+
+
+def resolve_column(df, canonical, aliases=None):
+    cols_lower = {c.strip().strip("\ufeff").lower(): c for c in df.columns}
+    if canonical.lower() in cols_lower:
+        return cols_lower[canonical.lower()]
+    for alias in (aliases or []):
+        if alias.lower() in cols_lower:
+            return cols_lower[alias.lower()]
+    return None
+
+
+def resolve_columns(df, mapping):
+    return {k: resolve_column(df, k, v) for k, v in mapping.items()}
+
+
+def rename_resolved(df, resolved):
+    rename_map = {actual: canonical
+                  for canonical, actual in resolved.items()
+                  if actual is not None and actual != canonical}
+    return df.rename(columns=rename_map)
+
+
+def estimate_stream_temperature(elevation_m, drainage_area_km2):
+    return (BASE_TEMP_AT_1500M
+            - TEMP_LAPSE_RATE * (elevation_m - 1500.0)
+            + 1.5 * np.log10(drainage_area_km2 + 1.0))
+
+
+def haversine_km(lon1, lat1, lon2, lat2):
+    R = 6371.0088
+    phi1, phi2 = radians(lat1), radians(lat2)
+    dphi = radians(lat2 - lat1)
+    dlam = radians(lon2 - lon1)
+    a = sin(dphi / 2)**2 + cos(phi1) * cos(phi2) * sin(dlam / 2)**2
+    return 2 * R * atan2(sqrt(a), sqrt(1 - a))
+
+
+def compute_passability_from_height(height_ft):
+    if pd.isna(height_ft) or height_ft <= 0:
+        return np.nan
+    h = height_ft * 0.3048
+    return 0.5 if h < 4.5 else (0.3 if h < 15 else 0.1)
+
+
+def resolve_dam_height(row):
+    for col in DAM_HEIGHT_PRIORITY:
+        val = row.get(col, np.nan)
+        if pd.notna(val) and val > 0:
+            return float(val)
+    return np.nan
+
+
+def qa_report(label, series, total):
+    if series is None or (isinstance(series, pd.Series) and series.empty):
+        print(f"    {label:<25s}: {'(column absent)':>8s}")
+        return
+    valid = series.notna().sum()
+    pct   = 100 * valid / total if total > 0 else 0
+    print(f"    {label:<25s}: {valid:>8,} / {total:,}  ({pct:5.1f}% valid)")
+
+
+def save_panel(fig, name):
+    png = os.path.join(OUTPUT_DIR, f"{name}.png")
+    pdf = os.path.join(OUTPUT_DIR, f"{name}.pdf")
+    try:
+        fig.savefig(png, dpi=DPI, bbox_inches="tight", facecolor="white")
+        fig.savefig(pdf,            bbox_inches="tight", facecolor="white")
+        print(f"  ✅ {name}.png + .pdf")
+    except Exception as e:
+        print(f"  ⚠ Save failed ({name}): {e}")
+
+
+def style_ax(ax):
+    """Apply consistent spine and tick styling."""
+    ax.tick_params(labelsize=FS_TICK, direction="in", length=4, width=0.7)
+    for spine in ax.spines.values():
+        spine.set_linewidth(0.8)
+
+
+# =============================================================================
+# MAIN
+# =============================================================================
+def main():
+    FLOWLINE_PATH = os.path.join(INPUT_DIR, FLOWLINE_FILE)
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+    print("=" * 70)
+    print("FIGURE 5  [v6 — larger fonts, Panel C legend upper left]")
+    print("Upper Colorado River Basin (HUC4 1401)")
+    print("=" * 70)
+    print(f"Time: {datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S KST')}")
+
+    plt.rcParams.update({"font.family": "sans-serif", "font.size": 10,
+                          "axes.linewidth": 0.8})
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 1  LOAD
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[1/10] Loading stream network data...")
+    t_step = time.time()
+
+    edges_df = pd.read_csv(FLOWLINE_PATH, encoding="utf-8-sig")
+    col_map  = {
+        "fromnode":   ["from_node", "fnode"],
+        "tonode":     ["to_node", "tnode"],
+        "lengthkm":   ["length_km", "length"],
+        "totdasqkm":  ["totda_sqkm", "drainage_area"],
+        "streamorde": ["stream_order", "strahler"],
+        "slope":      [],
+        "maxelevsmo": ["max_elev_smooth", "maxelev"],
+        "minelevsmo": ["min_elev_smooth", "minelev"],
+        "start_lon":  ["startlon"],
+        "start_lat":  ["startlat"],
+        "end_lon":    ["endlon"],
+        "end_lat":    ["endlat"],
+    }
+    resolved = resolve_columns(edges_df, col_map)
+    edges_df = rename_resolved(edges_df, resolved)
+
+    for req in ["fromnode", "tonode"]:
+        if resolved[req] is None:
+            raise ValueError(f"Column '{req}' not found")
+
+    edges_df = edges_df.dropna(subset=["fromnode", "tonode"])
+    edges_df["fromnode"] = edges_df["fromnode"].astype(int)
+    edges_df["tonode"]   = edges_df["tonode"].astype(int)
+
+    for col in ["maxelevsmo", "minelevsmo"]:
+        if col in edges_df.columns:
+            edges_df[col] = pd.to_numeric(edges_df[col], errors="coerce") / 100.0
+
+    if "maxelevsmo" in edges_df.columns and "minelevsmo" in edges_df.columns:
+        edges_df["mean_elev_m"] = (edges_df["maxelevsmo"] + edges_df["minelevsmo"]) / 2
+    else:
+        edges_df["mean_elev_m"] = np.nan
+
+    if "slope" in edges_df.columns:
+        edges_df["slope"] = pd.to_numeric(edges_df["slope"], errors="coerce")
+        edges_df.loc[edges_df["slope"] < 0, "slope"] = np.nan
+        edges_df.loc[edges_df["slope"] > 1, "slope"] = np.nan
+
+    n_total    = len(edges_df)
+    coord_cols = ["start_lon", "start_lat", "end_lon", "end_lat"]
+    has_coords = edges_df[coord_cols].notna().all(axis=1)
+    print(f"  Loaded {n_total:,} flowlines ({has_coords.sum():,} with full coords)")
+    for col in ["lengthkm", "totdasqkm", "streamorde", "slope",
+                "mean_elev_m", "start_lon", "end_lon"]:
+        if col in edges_df.columns:
+            qa_report(col, edges_df[col], n_total)
+    print(f"  ✓ Step 1 done ({time.time()-t_step:.1f}s)")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 2  TEMPERATURES
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[2/10] Estimating stream temperatures...")
+    t_step    = time.time()
+    temp_mask = edges_df["mean_elev_m"].notna() & edges_df["totdasqkm"].notna()
+
+    edges_df["temperature"] = np.nan
+    edges_df.loc[temp_mask, "temperature"] = estimate_stream_temperature(
+        edges_df.loc[temp_mask, "mean_elev_m"].values,
+        edges_df.loc[temp_mask, "totdasqkm"].values,
+    )
+    edges_df["temperature"] = edges_df["temperature"].clip(TEMP_CLIP_MIN, TEMP_CLIP_MAX)
+
+    has_temp = edges_df["temperature"].notna()
+    node_temp_avg = {}
+    for _, row in edges_df.loc[has_temp].iterrows():
+        t = row["temperature"]
+        for nid in (int(row["fromnode"]), int(row["tonode"])):
+            node_temp_avg.setdefault(nid, []).append(t)
+    node_temp_avg = {n: np.mean(ts) for n, ts in node_temp_avg.items()}
+    print(f"  Temperatures computed: {has_temp.sum():,} | Nodes: {len(node_temp_avg):,}")
+    print(f"  ✓ Step 2 done ({time.time()-t_step:.1f}s)")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 3  BUILD GRAPH
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[3/10] Building stream network graph...")
+    t_step  = time.time()
+    G       = nx.DiGraph()
+    nc      = {}  # node_coords
+    fn_arr  = edges_df["fromnode"].values
+    tn_arr  = edges_df["tonode"].values
+
+    for i in range(n_total):
+        fn, tn = int(fn_arr[i]), int(tn_arr[i])
+        row    = edges_df.iloc[i]
+        attrs  = {}
+        for k, c in [("length","lengthkm"), ("drainage_area","totdasqkm"),
+                     ("temperature","temperature"), ("mean_elev_m","mean_elev_m")]:
+            if pd.notna(row.get(c)): attrs[k] = float(row[c])
+        if pd.notna(row.get("streamorde")): attrs["stream_order"] = int(row["streamorde"])
+        if pd.notna(row.get("slope")):      attrs["slope"]        = float(row["slope"])
+        if pd.notna(row.get("start_lon")) and pd.notna(row.get("start_lat")):
+            attrs["start_lon"] = float(row["start_lon"])
+            attrs["start_lat"] = float(row["start_lat"])
+            nc[fn] = (float(row["start_lon"]), float(row["start_lat"]))
+        if pd.notna(row.get("end_lon")) and pd.notna(row.get("end_lat")):
+            attrs["end_lon"] = float(row["end_lon"])
+            attrs["end_lat"] = float(row["end_lat"])
+            nc[tn] = (float(row["end_lon"]), float(row["end_lat"]))
+        G.add_edge(fn, tn, **attrs)
+
+    wccs         = sorted(nx.weakly_connected_components(G), key=len, reverse=True)
+    G_main       = G.subgraph(wccs[0]).copy()
+    n_main_nodes = G_main.number_of_nodes()
+    node_coords  = nc
+
+    lons = [c[0] for c in node_coords.values()]
+    lats = [c[1] for c in node_coords.values()]
+    BBOX = {"west": min(lons), "east": max(lons),
+            "south": min(lats), "north": max(lats)}
+
+    total_length_km  = sum(d.get("length", 0) for _, _, d in G_main.edges(data=True))
+    n_slope_barriers = 0
+    for u, v, d in G_main.edges(data=True):
+        slope = d.get("slope")
+        if slope is not None and slope > SLOPE_BARRIER_THRESHOLD:
+            d["passability"] = max(0.0, 1.0 - slope / SLOPE_BARRIER_THRESHOLD)
+            n_slope_barriers += 1
+        else:
+            d["passability"] = 1.0
+
+    print(f"  Main component: {n_main_nodes:,} nodes | "
+          f"length: {total_length_km:,.0f} km | slope barriers: {n_slope_barriers:,}")
+    print(f"  ✓ Step 3 done ({time.time()-t_step:.1f}s)")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 4  NID DAMS
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[4/10] Loading NID dams...")
+    t_step   = time.time()
+    dams_df  = None
+    n_snapped = 0
+    for dp in [os.path.join(INPUT_DIR, DAM_FILE),
+               os.path.join(INPUT_DIR, DAM_FILE_ALT),
+               os.path.join(os.path.dirname(INPUT_DIR), DAM_FILE),
+               os.path.join(os.path.dirname(INPUT_DIR), DAM_FILE_ALT)]:
+        if os.path.exists(dp):
+            dams_df = pd.read_csv(dp, encoding="utf-8-sig", low_memory=False)
+            dams_df.columns = [c.strip().lower() for c in dams_df.columns]
+            dams_df = dams_df.loc[:, ~dams_df.columns.duplicated()]
+            print(f"  Loaded: {dp} ({len(dams_df):,} rows)")
+            break
+
+    if dams_df is not None:
+        lat_col = resolve_column(dams_df, "latitude",  ["lat", "dam_latitude"])
+        lon_col = resolve_column(dams_df, "longitude", ["lon", "long", "dam_longitude"])
+        if lat_col and lon_col:
+            lat_s = dams_df[lat_col]
+            lon_s = dams_df[lon_col]
+            if isinstance(lat_s, pd.DataFrame): lat_s = lat_s.iloc[:, 0]
+            if isinstance(lon_s, pd.DataFrame): lon_s = lon_s.iloc[:, 0]
+            dams_df        = dams_df.copy()
+            dams_df["_lat"] = pd.to_numeric(lat_s, errors="coerce")
+            dams_df["_lon"] = pd.to_numeric(lon_s, errors="coerce")
+            dams_df        = dams_df.dropna(subset=["_lat", "_lon"])
+            if len(dams_df) > 1000:
+                margin  = 0.5
+                dams_df = dams_df.loc[
+                    (dams_df["_lat"] >= BBOX["south"] - margin) &
+                    (dams_df["_lat"] <= BBOX["north"] + margin) &
+                    (dams_df["_lon"] >= BBOX["west"]  - margin) &
+                    (dams_df["_lon"] <= BBOX["east"]  + margin)].copy()
+                print(f"  Filtered: {len(dams_df):,} dams in basin")
+
+            edge_midpoints, edge_keys = [], []
+            for u, v, d in G_main.edges(data=True):
+                sl = d.get("start_lat"); slo = d.get("start_lon")
+                el = d.get("end_lat");   elo = d.get("end_lon")
+                if all(x is not None for x in [sl, slo, el, elo]):
+                    edge_midpoints.append(((slo + elo) / 2, (sl + el) / 2))
+                    edge_keys.append((u, v))
+
+            if edge_midpoints:
+                tree = cKDTree(np.array(edge_midpoints))
+                for _, dam in dams_df.iterrows():
+                    dlat, dlon = float(dam["_lat"]), float(dam["_lon"])
+                    ht       = resolve_dam_height(dam)
+                    dam_pass = compute_passability_from_height(ht)
+                    if pd.isna(dam_pass):
+                        continue
+                    dists, idxs = tree.query([dlon, dlat], k=DAM_SNAP_K_NEIGHBORS)
+                    if np.isscalar(dists): dists, idxs = [dists], [idxs]
+                    for _, idx in zip(dists, idxs):
+                        if idx >= len(edge_keys): continue
+                        u, v = edge_keys[idx]
+                        if haversine_km(dlon, dlat, *edge_midpoints[idx]) <= DAM_SNAP_RADIUS_KM:
+                            G_main[u][v]["passability"] = min(
+                                G_main[u][v].get("passability", 1.0), dam_pass)
+                            n_snapped += 1
+                            break
+                print(f"  Snapped: {n_snapped}")
+    else:
+        print("  ⚠ No dam file found")
+
+    n_barriers = sum(1 for _, _, d in G_main.edges(data=True)
+                     if d.get("passability", 1.0) < 1.0)
+    print(f"  Total barrier edges: {n_barriers:,}")
+    print(f"  ✓ Step 4 done ({time.time()-t_step:.1f}s)")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 5  HABITAT QUALITY
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[5/10] Computing habitat quality...")
+    t_step       = time.time()
+    habitat_quality = {}
+    main_node_list  = list(G_main.nodes())
+
+    for ni, node in enumerate(main_node_list):
+        if ni % 5000 == 0 or ni == n_main_nodes - 1:
+            progress_bar(ni + 1, n_main_nodes, prefix="HQ ", t0=t_step)
+        temp = node_temp_avg.get(node)
+        if temp is None: continue
+        habitat_quality[node] = 1.0 if temp <= COLDWATER_THRESHOLD else 0.0
+
+    n_cw_hq = sum(1 for v in habitat_quality.values() if v > 0)
+    print(f"\n  HQ: {len(habitat_quality):,} nodes "
+          f"({n_cw_hq:,} coldwater, {len(habitat_quality)-n_cw_hq:,} warmwater)")
+    print(f"  ✓ Step 5 done ({time.time()-t_step:.1f}s)")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 6  HCI
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[6/10] Computing HCI...")
+    t_step = time.time()
+    rng    = np.random.RandomState(42)
+    main_nodes   = np.array(list(G_main.nodes()))
+    sample_nodes = (list(rng.choice(main_nodes, HCI_SAMPLE_SIZE, replace=False))
+                    if len(main_nodes) > HCI_SAMPLE_SIZE else list(main_nodes))
+    G_und = G_main.to_undirected()
+    HCI   = {}
+
+    for idx, source in enumerate(sample_nodes):
+        if idx % 200 == 0 or idx == len(sample_nodes) - 1:
+            progress_bar(idx + 1, len(sample_nodes), prefix="HCI ", t0=t_step)
+        if habitat_quality.get(source) is None: continue
+        accessible, total_h = 0.0, 0.0
+        visited = {source: (0.0, 1.0)}
+        queue   = [(source, 0.0, 1.0)]
+        while queue:
+            current, dist, cum_pass = queue.pop(0)
+            h = habitat_quality.get(current)
+            if h is not None:
+                total_h    += h
+                accessible += h * cum_pass * np.exp(-dist / DISPERSAL_SCALE_LAMBDA)
+            for nbr in G_und.neighbors(current):
+                if nbr in visited: continue
+                ed = (G_main[current][nbr] if G_main.has_edge(current, nbr)
+                      else G_main[nbr][current] if G_main.has_edge(nbr, current)
+                      else None)
+                if ed is None: continue
+                edge_len = ed.get("length")
+                if edge_len is None: continue
+                new_dist = dist + edge_len
+                new_pass = cum_pass * ed.get("passability", 1.0)
+                if new_dist <= MAX_FISH_MOVEMENT_KM and new_pass > 0.01:
+                    visited[nbr] = (new_dist, new_pass)
+                    queue.append((nbr, new_dist, new_pass))
+        if total_h > 0:
+            HCI[source] = accessible / total_h
+
+    hci_values = list(HCI.values())
+    mean_hci   = np.mean(hci_values) if hci_values else 0.0
+    hci_thresh = np.percentile(hci_values, 90) if hci_values else 1.0
+    connectivity_hotspots = [n for n, v in HCI.items() if v >= hci_thresh]
+
+    nodes_with_temp = len([n for n in G_main.nodes() if n in node_temp_avg])
+    coldwater_nodes = {n for n in G_main.nodes()
+                       if node_temp_avg.get(n, 999) <= COLDWATER_THRESHOLD}
+    optimal_nodes   = {n for n in G_main.nodes()
+                       if OPTIMAL_TEMP_MIN <= node_temp_avg.get(n, -1) <= OPTIMAL_TEMP_MAX}
+
+    print(f"\n  HCI: {len(HCI):,} nodes | mean={mean_hci:.4f} | "
+          f"hotspots: {len(connectivity_hotspots):,}")
+    print(f"  ✓ Step 6 done ({time.time()-t_step:.1f}s)")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 7  NHI
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[7/10] Computing NHI...")
+    t_step         = time.time()
+    NHI            = {}
+    n_hci_fallback = 0
+
+    for ni, node in enumerate(main_node_list):
+        if ni % 5000 == 0 or ni == n_main_nodes - 1:
+            progress_bar(ni + 1, n_main_nodes, prefix="NHI ", t0=t_step)
+        temp    = node_temp_avg.get(node)
+        t_score = (np.exp(-((temp - NHI_TEMP_MU)**2) / (2 * NHI_TEMP_SIGMA**2))
+                   if temp is not None else 0.0)
+        if node in HCI:
+            c_score = HCI[node]
+        else:
+            c_score = mean_hci; n_hci_fallback += 1
+        h_score = habitat_quality.get(node, 0.0)
+        das = ([d["drainage_area"] for _, _, d in G_main.out_edges(node, data=True)
+                if "drainage_area" in d] +
+               [d["drainage_area"] for _, _, d in G_main.in_edges(node, data=True)
+                if "drainage_area" in d])
+        if das:
+            s_score = np.exp(-((np.log10(np.mean(das) + 1) - 2.0)**2) / 2)
+            NHI[node] = (W_T_NHI*t_score + W_C_NHI*c_score
+                         + W_H_NHI*h_score + W_S_NHI*s_score)
+        else:
+            w = W_T_NHI + W_C_NHI + W_H_NHI
+            NHI[node] = (W_T_NHI/w*t_score + W_C_NHI/w*c_score + W_H_NHI/w*h_score)
+
+    nhi_values      = list(NHI.values())
+    n_nhi           = max(len(NHI), 1)
+    excellent_nodes = [n for n, v in NHI.items() if v >= NHI_EXCELLENT]
+    good_nodes      = [n for n, v in NHI.items() if NHI_GOOD <= v < NHI_EXCELLENT]
+    fair_nodes      = [n for n, v in NHI.items() if NHI_FAIR <= v < NHI_GOOD]
+    poor_nodes      = [n for n, v in NHI.items() if v < NHI_FAIR]
+    pct_exc  = 100*len(excellent_nodes)/n_nhi
+    pct_good = 100*len(good_nodes)/n_nhi
+    pct_fair = 100*len(fair_nodes)/n_nhi
+    pct_poor = 100*len(poor_nodes)/n_nhi
+
+    pct_cw   = 100*len(coldwater_nodes)/max(nodes_with_temp,1)
+    pct_op   = 100*len(optimal_nodes)/max(nodes_with_temp,1)
+    pct_hc   = 100*len(connectivity_hotspots)/max(len(HCI),1)
+
+    print(f"\n  NHI: {len(NHI):,} nodes | mean={np.mean(nhi_values):.4f} | "
+          f"fallback: {n_hci_fallback:,}")
+    print(f"  ✓ Step 7 done ({time.time()-t_step:.1f}s)")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 8  CATCHMENT DELINEATION
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[8/10] Delineating sub-catchments...")
+    t_step = time.time()
+
+    node_da = {}
+    for node in G_main.nodes():
+        das = ([d["drainage_area"] for _, _, d in G_main.out_edges(node, data=True)
+                if "drainage_area" in d] +
+               [d["drainage_area"] for _, _, d in G_main.in_edges(node, data=True)
+                if "drainage_area" in d])
+        if das: node_da[node] = max(das)
+
+    outlets = sorted(
+        [n for n in G_main.nodes()
+         if G_main.in_degree(n) >= 2 and node_da.get(n, 0) >= CATCHMENT_MIN_DA_KM2],
+        key=lambda n: node_da.get(n, 0), reverse=True)
+
+    G_rev = G_main.reverse()
+    node_catchment = {}
+    for oi, outlet in enumerate(outlets):
+        if oi % 20 == 0 or oi == len(outlets)-1:
+            progress_bar(oi+1, len(outlets), prefix="Catchments ", t0=t_step)
+        visited = {outlet}; queue = [outlet]
+        while queue:
+            cur = queue.pop(0)
+            for pred in G_rev.neighbors(cur):
+                if pred not in visited:
+                    visited.add(pred); queue.append(pred)
+        for n in visited: node_catchment[n] = outlet
+
+    catchment_nodes  = defaultdict(set)
+    for n, o in node_catchment.items(): catchment_nodes[o].add(n)
+    valid_catchments = {o: ns for o, ns in catchment_nodes.items()
+                        if len(ns) >= CATCHMENT_MIN_NODES}
+    print(f"\n  Sub-catchments: {len(valid_catchments):,}")
+    print(f"  ✓ Step 8 done ({time.time()-t_step:.1f}s)")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 9  CATCHMENT HEALTH
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[9/10] Catchment-scale health analysis...")
+    t_step = time.time()
+
+    catchment_stats = []
+    for ci, (outlet, nodes) in enumerate(valid_catchments.items()):
+        if ci % 20 == 0 or ci == len(valid_catchments)-1:
+            progress_bar(ci+1, len(valid_catchments), prefix="Analysis ", t0=t_step)
+        c_nhi   = [NHI[n]           for n in nodes if n in NHI]
+        c_hci   = [HCI[n]           for n in nodes if n in HCI]
+        c_temps = [node_temp_avg[n] for n in nodes if n in node_temp_avg]
+        ie      = [(u,v,d) for u,v,d in G_main.edges(data=True)
+                   if u in nodes and v in nodes]
+        cw_frac = sum(1 for t in c_temps if t <= COLDWATER_THRESHOLD)/max(len(c_temps),1)
+        n_exc   = sum(1 for n in nodes if NHI.get(n,0) >= NHI_EXCELLENT)
+        catchment_stats.append({
+            "outlet": outlet, "n_nodes": len(nodes),
+            "drainage_area": node_da.get(outlet, np.nan),
+            "mean_nhi":      np.mean(c_nhi)   if c_nhi   else np.nan,
+            "mean_hci":      np.mean(c_hci)   if c_hci   else np.nan,
+            "mean_temp":     np.mean(c_temps)  if c_temps else np.nan,
+            "cw_fraction":   cw_frac,
+            "barrier_edges": sum(1 for _,_,d in ie if d.get("passability",1.0)<1.0),
+            "mean_passability": np.mean([d.get("passability",1.0) for _,_,d in ie])
+                                if ie else np.nan,
+            "n_excellent":   n_exc,
+            "excellent_pct": 100*n_exc/max(len(nodes),1),
+        })
+
+    catchment_df = (pd.DataFrame(catchment_stats)
+                    .sort_values("mean_nhi", ascending=False).reset_index(drop=True))
+
+    between_var  = catchment_df["mean_nhi"].var() if len(catchment_df)>1 else 0
+    within_vars  = []
+    for outlet, nodes in valid_catchments.items():
+        c = [NHI[n] for n in nodes if n in NHI]
+        if len(c)>1: within_vars.append(np.var(c))
+    within_var = np.mean(within_vars) if within_vars else 0
+    total_var  = between_var + within_var
+
+    cross_edges    = [(u,v,d) for u,v,d in G_main.edges(data=True)
+                      if u in node_catchment and v in node_catchment
+                      and node_catchment[u] != node_catchment[v]]
+    cross_barriers = sum(1 for _,_,d in cross_edges if d.get("passability",1.0)<1.0)
+
+    try:
+        catchment_df.to_csv(os.path.join(OUTPUT_DIR,"Figure5_catchment_health.csv"),
+                            index=False)
+    except Exception as e:
+        print(f"  ⚠ CSV save failed: {e}")
+    print(f"\n  ✓ Step 9 done ({time.time()-t_step:.1f}s)")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 10  PANELS (saved separately)
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[10/10] Creating panels...")
+    t_step = time.time()
+
+    # Shared: stream segments + edge NHI array
+    has_all_coords = edges_df[coord_cols].notna().all(axis=1)
+    plot_df        = edges_df.loc[has_all_coords]
+    segments       = np.column_stack([
+        plot_df["start_lon"].values, plot_df["start_lat"].values,
+        plot_df["end_lon"].values,   plot_df["end_lat"].values,
+    ]).reshape(-1, 2, 2)
+
+    edge_nhi = []
+    for _, row in plot_df.iterrows():
+        fn, tn = int(row["fromnode"]), int(row["tonode"])
+        vals   = [x for x in [NHI.get(fn, np.nan), NHI.get(tn, np.nan)]
+                  if not np.isnan(x)]
+        edge_nhi.append(np.mean(vals) if vals else 0.5)
+    edge_nhi = np.array(edge_nhi)
+
+    vmin_nhi = np.percentile(nhi_values, 5)
+    vmax_nhi = np.percentile(nhi_values, 95)
+    norm     = Normalize(vmin=vmin_nhi, vmax=vmax_nhi)
+
+    buf    = 0.08
+    aspect = 1 / np.cos(np.radians((BBOX["south"] + BBOX["north"]) / 2))
+
+    # Catchment convex hulls
+    catchment_hulls = {}
+    for outlet, nodes in valid_catchments.items():
+        pts = [node_coords[n] for n in nodes if n in node_coords]
+        if len(pts) >= 4:
+            try:
+                arr  = np.array(pts)
+                hull = ConvexHull(arr)
+                catchment_hulls[outlet] = arr[hull.vertices]
+            except Exception:
+                pass
+    print(f"  Catchment hulls: {len(catchment_hulls)}")
+
+    def add_hulls(ax):
+        for hull_pts in catchment_hulls.values():
+            ax.add_patch(MplPolygon(hull_pts, closed=True, fill=False,
+                                    edgecolor="0.3", linewidth=1.0,
+                                    alpha=0.6, linestyle="--", zorder=3))
+
+    # ═════════════════════════════════════════════════════════════════════
+    # PANEL A — NHI map  (12 × 8 in)
+    # ═════════════════════════════════════════════════════════════════════
+    print("\n  ── Panel A ──")
+    fig_a, ax_a = plt.subplots(figsize=(12, 8))
+
+    lc = LineCollection(segments, cmap="RdYlGn", norm=norm,
+                        linewidths=0.5, alpha=0.80, zorder=2)
+    lc.set_array(edge_nhi)
+    ax_a.add_collection(lc)
+
+    cb_a = plt.colorbar(lc, ax=ax_a, shrink=0.70, pad=0.03, aspect=25)
+    cb_a.set_label("Network Health Index (NHI)", fontsize=FS_CB, labelpad=8)
+    cb_a.ax.tick_params(labelsize=FS_CB_TK)
+    cb_a.outline.set_linewidth(0.6)
+
+    add_hulls(ax_a)
+    ax_a.legend(handles=[Line2D([0],[0], ls="--", color="0.4", lw=1.0,
+                                label="Catchment boundary")],
+                loc="upper left", fontsize=FS_LEGEND, framealpha=0.9)
+
+    ax_a.set_xlim(BBOX["west"]-buf, BBOX["east"]+buf)
+    ax_a.set_ylim(BBOX["south"]-buf, BBOX["north"]+buf)
+    ax_a.set_xlabel("Longitude",  fontsize=FS_LABEL)
+    ax_a.set_ylabel("Latitude",   fontsize=FS_LABEL)
+    ax_a.set_title("(A)", fontsize=FS_TITLE, loc="left", pad=8, fontweight="bold")
+    ax_a.set_aspect(aspect)
+    style_ax(ax_a)
+
+    fig_a.tight_layout()
+    save_panel(fig_a, "Figure5A_NHI_map")
+    plt.show() if SHOW_FIGURE else plt.close(fig_a)
+
+    # ═════════════════════════════════════════════════════════════════════
+    # PANEL B — NHI Histogram  (8 × 6 in)
+    # ═════════════════════════════════════════════════════════════════════
+    print("\n  ── Panel B ──")
+    fig_b, ax_b = plt.subplots(figsize=(8, 6))
+
+    bins = np.linspace(0, 1, 41)
+    _, bins_out, patches = ax_b.hist(nhi_values, bins=bins,
+                                     edgecolor="white", linewidth=0.5)
+    for i, patch in enumerate(patches):
+        bc = (bins_out[i] + bins_out[i+1]) / 2
+        patch.set_facecolor(
+            "#1a9850" if bc >= NHI_EXCELLENT else
+            "#91cf60" if bc >= NHI_GOOD      else
+            "#fee08b" if bc >= NHI_FAIR      else "#d73027")
+
+    for thresh in [NHI_FAIR, NHI_GOOD, NHI_EXCELLENT]:
+        ax_b.axvline(x=thresh, color="black", ls="--", lw=1, alpha=0.7)
+    ax_b.axvline(x=np.mean(nhi_values), color="#2166ac", ls="-", lw=2)
+
+    ax_b.legend(handles=[
+        Patch(facecolor="#1a9850",
+              label=f"Excellent (≥{NHI_EXCELLENT})  {pct_exc:.1f}%"),
+        Patch(facecolor="#91cf60",
+              label=f"Good ({NHI_GOOD}–{NHI_EXCELLENT})  {pct_good:.1f}%"),
+        Patch(facecolor="#fee08b",
+              label=f"Fair ({NHI_FAIR}–{NHI_GOOD})  {pct_fair:.1f}%"),
+        Patch(facecolor="#d73027",
+              label=f"Poor (<{NHI_FAIR})  {pct_poor:.1f}%"),
+        Line2D([0],[0], color="#2166ac", lw=2,
+               label=f"Mean = {np.mean(nhi_values):.3f}"),
+    ], loc="upper left", fontsize=FS_LEGEND_S, framealpha=0.9)
+
+    ax_b.set_xlabel("Network Health Index (NHI)", fontsize=FS_LABEL_S)
+    ax_b.set_ylabel("Number of Nodes",            fontsize=FS_LABEL_S)
+    ax_b.set_title("(B)", fontsize=FS_TITLE_S, loc="left", pad=8, fontweight="bold")
+    ax_b.tick_params(labelsize=FS_TICK_S, direction="in", length=4, width=0.7)
+    for spine in ax_b.spines.values():
+        spine.set_linewidth(0.8)
+
+    fig_b.tight_layout()
+    save_panel(fig_b, "Figure5B_NHI_histogram")
+    plt.show() if SHOW_FIGURE else plt.close(fig_b)
+
+    # ═════════════════════════════════════════════════════════════════════
+    # PANEL C — HCI vs Temperature  (8 × 6 in)
+    # ═════════════════════════════════════════════════════════════════════
+    print("\n  ── Panel C ──")
+    fig_c, ax_c = plt.subplots(figsize=(8, 6))
+
+    sc_temps, sc_hcis, sc_nhis = [], [], []
+    for node in HCI:
+        t = node_temp_avg.get(node)
+        if t is not None:
+            sc_temps.append(t)
+            sc_hcis.append(HCI[node])
+            sc_nhis.append(NHI.get(node, 0.5))
+
+    if sc_temps:
+        sc = ax_c.scatter(sc_temps, sc_hcis, c=sc_nhis, cmap="RdYlGn",
+                          s=8, alpha=0.55, edgecolors="none",
+                          rasterized=True, vmin=vmin_nhi, vmax=vmax_nhi)
+        cb_c = plt.colorbar(sc, ax=ax_c, shrink=0.70, pad=0.03, aspect=25)
+        cb_c.set_label("NHI", fontsize=FS_CB_S, labelpad=8)
+        cb_c.ax.tick_params(labelsize=FS_CB_TK_S)
+        cb_c.outline.set_linewidth(0.6)
+
+    ax_c.axvline(x=COLDWATER_THRESHOLD, color="#2166ac", ls="--", lw=1.5,
+                 label=f"Coldwater threshold ({COLDWATER_THRESHOLD}°C)")
+    ax_c.axvspan(OPTIMAL_TEMP_MIN, OPTIMAL_TEMP_MAX, alpha=0.15, color="#1a9850",
+                 label=f"Optimal range ({OPTIMAL_TEMP_MIN}–{OPTIMAL_TEMP_MAX}°C)")
+
+    ax_c.set_xlabel("Stream Temperature (°C)",          fontsize=FS_LABEL_S)
+    ax_c.set_ylabel("Habitat Connectivity Index (HCI)", fontsize=FS_LABEL_S)
+    ax_c.set_title("(C)", fontsize=FS_TITLE_S, loc="left", pad=8, fontweight="bold")
+    # ── v6 FIX: legend placed outside axes, below the plot ──
+    ax_c.legend(loc="upper center",
+                bbox_to_anchor=(0.42, -0.18),
+                ncol=1, fontsize=FS_LEGEND_S, framealpha=0.9)
+    ax_c.set_xlim(0, 30); ax_c.set_ylim(0, 1.05)
+    ax_c.tick_params(labelsize=FS_TICK_S, direction="in", length=4, width=0.7)
+    for spine in ax_c.spines.values():
+        spine.set_linewidth(0.8)
+
+    fig_c.tight_layout(rect=[0, 0.14, 1, 1])
+    save_panel(fig_c, "Figure5C_HCI_temp_scatter")
+    plt.show() if SHOW_FIGURE else plt.close(fig_c)
+
+    # ═════════════════════════════════════════════════════════════════════
+    # PANEL D — Catchment NHI Boxplot  (12 × 6 in)
+    # ═════════════════════════════════════════════════════════════════════
+    print("\n  ── Panel D ──")
+    fig_d, ax_d = plt.subplots(figsize=(12, 6))
+
+    box_data, box_medians, box_barriers = [], [], []
+    for outlet, nodes in valid_catchments.items():
+        c_nhi = [NHI[n] for n in nodes if n in NHI]
+        if len(c_nhi) >= 10:
+            bc = sum(1 for u,v,d in G_main.edges(data=True)
+                     if u in nodes and v in nodes
+                     and d.get("passability",1.0) < 1.0)
+            box_data.append(c_nhi)
+            box_medians.append(np.median(c_nhi))
+            box_barriers.append(bc)
+
+    sort_idx     = np.argsort(box_medians)[::-1]
+    box_data     = [box_data[i]     for i in sort_idx]
+    box_medians  = [box_medians[i]  for i in sort_idx]
+    box_barriers = [box_barriers[i] for i in sort_idx]
+
+    max_boxes = 30
+    if len(box_data) > max_boxes:
+        half = max_boxes // 2
+        box_data     = box_data[:half]    + box_data[-half:]
+        box_medians  = box_medians[:half]  + box_medians[-half:]
+        box_barriers = box_barriers[:half] + box_barriers[-half:]
+
+    if box_data:
+        bp = ax_d.boxplot(box_data, vert=True, patch_artist=True,
+                          widths=0.6, showfliers=False,
+                          medianprops=dict(color="black", linewidth=1.5),
+                          whiskerprops=dict(color="0.5", linewidth=0.8),
+                          capprops=dict(color="0.5", linewidth=0.8))
+
+        cmap_box = plt.cm.RdYlGn
+        med_min  = min(box_medians); med_max = max(box_medians)
+        med_rng  = med_max - med_min if med_max > med_min else 1.0
+        for patch, med in zip(bp["boxes"], box_medians):
+            patch.set_facecolor(cmap_box((med - med_min) / med_rng))
+            patch.set_edgecolor("0.3"); patch.set_linewidth(0.6); patch.set_alpha(0.85)
+
+        for thresh, col in [(NHI_EXCELLENT,"#1a9850"),(NHI_GOOD,"#91cf60"),
+                             (NHI_FAIR,"#fee08b")]:
+            ax_d.axhline(y=thresh, color=col, ls="--", lw=1, alpha=0.8)
+        ax_d.axhline(y=np.mean(nhi_values), color="#2166ac", ls="-", lw=1.5, alpha=0.8)
+
+        if box_barriers:
+            b75 = np.percentile(box_barriers, 75)
+            for i, bc in enumerate(box_barriers):
+                if bc >= b75 and bc > 0:
+                    ax_d.plot(i+1, 0.02, marker="v", color="#d62728",
+                              markersize=5, zorder=10, clip_on=False)
+
+        ax_d.set_xticks(range(1, len(box_data)+1))
+        ax_d.set_xticklabels(
+            [f"C{i+1}" if i % 2 == 0 else "" for i in range(len(box_data))],
+            fontsize=FS_XTICK_D_S, rotation=45, ha="right")
+
+        ax_d.legend(handles=[
+            Line2D([0],[0], color="#2166ac", lw=1.5,
+                   label=f"Basin mean ({np.mean(nhi_values):.3f})"),
+            Line2D([0],[0], color="#1a9850", ls="--", lw=1,
+                   label=f"Excellent (≥{NHI_EXCELLENT})"),
+            Line2D([0],[0], color="#91cf60", ls="--", lw=1,
+                   label=f"Good (≥{NHI_GOOD})"),
+            Line2D([0],[0], marker="v", color="#d62728", ls="none",
+                   markersize=5, label="High barrier count (top 25%)"),
+        ], loc="lower left", fontsize=FS_LEGEND_S, framealpha=0.9)
+        ax_d.set_ylim(0, 1.0)
+
+    ax_d.set_ylabel("Network Health Index (NHI)",             fontsize=FS_LABEL_S)
+    ax_d.set_xlabel(f"Sub-catchments (n={len(box_data)}, ranked by median NHI)",
+                    fontsize=FS_XLABEL_D_S)
+    ax_d.set_title("(D)", fontsize=FS_TITLE_S, loc="left", pad=8, fontweight="bold")
+    ax_d.tick_params(labelsize=FS_TICK_S, direction="in", length=4, width=0.7)
+    for spine in ax_d.spines.values():
+        spine.set_linewidth(0.8)
+
+    fig_d.tight_layout()
+    save_panel(fig_d, "Figure5D_catchment_boxplot")
+    plt.show() if SHOW_FIGURE else plt.close(fig_d)
+
+    print(f"\n  ✓ Step 10 done ({time.time()-t_step:.1f}s)")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # MANUSCRIPT SUMMARY
+    # ─────────────────────────────────────────────────────────────────────
+    mean_temp_all = np.mean(list(node_temp_avg.values()))
+    print("\n" + "=" * 70)
+    print("MANUSCRIPT PLACEHOLDERS  (Figure 5 v6)")
+    print("=" * 70)
+    print(f"""
+NETWORK:  {n_main_nodes:,} nodes | {G_main.number_of_edges():,} edges | {total_length_km:,.0f} km
+BARRIERS: slope={n_slope_barriers:,} | total={n_barriers:,} | cross-catchment={cross_barriers:,}
+CATCHMENTS: {len(valid_catchments):,} valid | between-var={100*between_var/max(total_var,1e-10):.1f}%
+
+THERMAL:  mean={mean_temp_all:.1f}°C | CW={len(coldwater_nodes):,}({pct_cw:.1f}%) | OPT={len(optimal_nodes):,}({pct_op:.1f}%)
+HCI:      {len(HCI):,} nodes | mean={mean_hci:.4f}±{np.std(hci_values):.4f} | hotspots={len(connectivity_hotspots):,}({pct_hc:.1f}%)
+NHI:      mean={np.mean(nhi_values):.4f} | range {np.min(nhi_values):.4f}–{np.max(nhi_values):.4f}
+          Excellent {pct_exc:.1f}% | Good {pct_good:.1f}% | Fair {pct_fair:.1f}% | Poor {pct_poor:.1f}%
+
+FABRICATION REMINDERS:
+  ⚠ NHI weights (0.30/0.30/0.25/0.15) — cite or state expert-derived
+  ⚠ T μ={NHI_TEMP_MU}°C, σ={NHI_TEMP_SIGMA}°C — cite source
+  ⚠ S μ=2 (100 km² optimal DA) — justify in Methods
+  ⚠ λ={DISPERSAL_SCALE_LAMBDA} km — cite (e.g. Isaak et al. 2014)
+  ⚠ BASE_TEMP_AT_1500M={BASE_TEMP_AT_1500M}°C — cite (Isaak et al. 2017)
+  ⚠ Passability breakpoints — cite Noonan et al. 2012, Kemp & O'Hanley 2010
+  ⚠ HCI imputed (mean={mean_hci:.4f}) for {n_hci_fallback:,} unsampled nodes — disclose in Methods
+""")
+    print(f"All panels saved to: {OUTPUT_DIR}")
+    print("Done!")
+
+
+if __name__ == "__main__":
+    main()

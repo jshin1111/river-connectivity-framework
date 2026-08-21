@@ -1,0 +1,90 @@
+
+import glob
+import numpy as np
+import pandas as pd
+from scipy.stats import spearmanr
+
+# -----------------------------------------------------------------------------
+# 1. Reduced NHI at catchment scale, derived in closed form
+#
+#    NHI_full = 0.30 S + 0.30 HC + 0.25 Q + 0.15 A
+#    NHI_red  = 0.40 S + 0.40 HC + 0.20 A = (NHI_full - 0.25 Q) / 0.75
+#
+#    Averaging over a catchment, mean(Q) is the coldwater fraction, which the
+#    Figure 5 script already stores as cw_fraction. So the catchment-mean
+#    reduced index follows without recomputing any node value.
+# -----------------------------------------------------------------------------
+
+P5 = sorted(glob.glob("./output/**/Figure5_catchment_health.csv", recursive=True))
+if not P5:
+    raise SystemExit("Figure5_catchment_health.csv not found under ./output")
+print("NHI source:", P5[-1])
+
+d5 = pd.read_csv(P5[-1])
+need = {"mean_nhi", "cw_fraction"}
+missing = need - set(d5.columns)
+if missing:
+    raise SystemExit(f"missing columns: {sorted(missing)}")
+
+d5 = d5.dropna(subset=["mean_nhi", "cw_fraction"]).copy()
+d5["mean_nhi_red"] = (d5["mean_nhi"] - 0.25 * d5["cw_fraction"]) / 0.75
+
+rho_nhi = spearmanr(d5["mean_nhi"], d5["mean_nhi_red"]).statistic
+print(f"\ncatchments: {len(d5)}")
+print(f"rho_nhi = {rho_nhi:.4f}   <-- quote this in Section 3.6 and the response")
+
+r_full = d5["mean_nhi"].rank(ascending=False)
+r_red = d5["mean_nhi_red"].rank(ascending=False)
+print(f"max rank shift: {int((r_full - r_red).abs().max())} places")
+print(f"catchments changing rank at all: {int((r_full != r_red).sum())} of {len(d5)}")
+
+print("\nlowest 5, published form :", d5.nsmallest(5, "mean_nhi")["outlet"].tolist())
+print("lowest 5, reduced form   :", d5.nsmallest(5, "mean_nhi_red")["outlet"].tolist())
+print("highest 5, published form:", d5.nlargest(5, "mean_nhi")["outlet"].tolist())
+print("highest 5, reduced form  :", d5.nlargest(5, "mean_nhi_red")["outlet"].tolist())
+print("  identical end sets support the 'same at both extremes' sentence")
+
+print(f"\nNHI_full range: {d5['mean_nhi'].min():.4f} - {d5['mean_nhi'].max():.4f}")
+print(f"NHI_red  range: {d5['mean_nhi_red'].min():.4f} - {d5['mean_nhi_red'].max():.4f}")
+
+# -----------------------------------------------------------------------------
+# 2. CCP range as actually computed, for L729-733
+# -----------------------------------------------------------------------------
+
+P4 = sorted(glob.glob("./output/**/Figure4_catchment_analysis.csv", recursive=True))
+if not P4:
+    print("\nFigure4_catchment_analysis.csv not found; skipping CCP check")
+else:
+    print("\nCCP source:", P4[-1])
+    d4 = pd.read_csv(P4[-1])
+    c = d4["CCP"].dropna()
+    print(f"CCP: n={len(c)}  min={c.min():.4f}  max={c.max():.4f}  "
+          f"mean={c.mean():.4f}  median={c.median():.4f}")
+    print("manuscript L729-733 states 'ranged from 0 to approximately 0.8'")
+
+    # the three inputs, to confirm the Table 2 rows and the E3 wording
+    for col in ("bhi_norm", "barrier_impact", "cw_fraction", "mean_bhi",
+                "mean_passability", "n_confluences"):
+        if col in d4.columns:
+            v = d4[col].dropna()
+            print(f"  {col:<18} {v.min():.4f} - {v.max():.4f}")
+
+    if {"bhi_norm", "barrier_impact", "cw_fraction"} <= set(d4.columns):
+        recomputed = (d4["bhi_norm"]
+                      * (0.5 + 0.5 * d4["barrier_impact"])
+                      * (0.5 + 0.5 * d4["cw_fraction"]))
+        gap = (recomputed - d4["CCP"]).abs().max()
+        print(f"\nmultiplicative form reproduces stored CCP to {gap:.2e}")
+        print("  ~1e-15 confirms the E3 equation matches what produced Figure 9(C)")
+
+    # does CCP correlate with NHI, i.e. is the reviewer's concern latent anyway?
+    if "outlet" in d4.columns and "outlet" in d5.columns:
+        m = d4[["outlet", "CCP"]].merge(d5[["outlet", "mean_nhi"]], on="outlet")
+        if len(m) > 2:
+            print(f"\nrho(CCP, mean_nhi) = "
+                  f"{spearmanr(m['CCP'], m['mean_nhi']).statistic:.3f}  (n={len(m)})")
+            print("  low or negative -> CCP and NHI are not near-duplicates,")
+            print("  which supports the response's claim that the printed")
+            print("  HCI+NHI overlap does not arise in the implemented form")
+
+print("\ndone")

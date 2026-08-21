@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+recompute_SI_minimal.py   (2026-06-22)
+
+
+
+import os
+import json
+from datetime import datetime, timezone
+from math import radians, sin, cos, sqrt, atan2
+
+import numpy as np
+import pandas as pd
+import networkx as nx
+
+# =============================================================================
+# CONFIG  (identical to figure scripts)
+# =============================================================================
+INPUT_DIR     = "/gpfs/home/s258630/R/Node and edge/input"
+OUTPUT_DIR    = "/gpfs/home/s258630/R/Node and edge/output"
+FLOWLINE_FILE = "full_hu4_1401_with_coords.csv"
+DAM_FILE      = "NID_dams_hu4_1401.csv"
+DAM_FILE_ALT  = "nid_dams_all.csv"
+OUT_JSON      = os.path.join(OUTPUT_DIR, "system_integrity_minimal.json")
+
+SLOPE_BARRIER_THRESHOLD = 0.08
+DAM_SNAP_RADIUS_KM      = 1.0
+DAM_SNAP_K_NEIGHBORS    = 8
+DAM_HEIGHT_PRIORITY     = ["nid_height", "dam_height", "hydraulic_height"]
+
+# B = barrier count for the (1 - B/B_max) term. The script computes SI under
+# BOTH definitions and reports them side by side, so the choice is made on what
+# the Methods prose means by "barriers" -- NOT by picking the preferred number.
+#   "dams" -> B = NID dams only (barrier term ~0.998; SI ~= structural completeness)
+#   "all"  -> B = dams + natural slope barriers (all reduced-passability edges)
+# Manuscript line 291 states natural barriers DO contribute to CE and SI, which
+# argues for "all". Set REPORTED_DEFINITION to the one your Methods supports;
+# both are printed regardless for transparency.
+REPORTED_DEFINITION = "all"
+
+
+# =============================================================================
+# HELPERS  (verbatim from figure scripts)
+# =============================================================================
+def resolve_column(df, canonical, aliases=None):
+    cols = {c.strip().strip("\ufeff").lower(): c for c in df.columns}
+    if canonical.lower() in cols:
+        return cols[canonical.lower()]
+    for a in (aliases or []):
+        if a.lower() in cols:
+            return cols[a.lower()]
+    return None
+
+
+def resolve_columns(df, mapping):
+    return {k: resolve_column(df, k, v) for k, v in mapping.items()}
+
+
+def rename_resolved(df, resolved):
+    rm = {actual: canon for canon, actual in resolved.items()
+          if actual is not None and actual != canon}
+    return df.rename(columns=rm)
+
+
+def haversine_km(lon1, lat1, lon2, lat2):
+    R = 6371.0088
+    p1, p2 = radians(lat1), radians(lat2)
+    dphi = radians(lat2 - lat1)
+    dlam = radians(lon2 - lon1)
+    a = sin(dphi/2)**2 + cos(p1)*cos(p2)*sin(dlam/2)**2
+    return 2*R*atan2(sqrt(a), sqrt(1-a))
+
+
+def compute_passability_from_height(h_ft):
+    if pd.isna(h_ft) or h_ft <= 0:
+        return np.nan
+    h = h_ft * 0.3048
+    return 0.5 if h < 4.5 else (0.3 if h < 15 else 0.1)
+
+
+def resolve_dam_height(row):
+    for c in DAM_HEIGHT_PRIORITY:
+        v = row.get(c, np.nan)
+        if pd.notna(v) and v > 0:
+            return float(v)
+    return np.nan
+
+
+# =============================================================================
+# BUILD GRAPH  (same construction as figure scripts; only what SI needs)
+# =============================================================================
+def build_network():
+    path = os.path.join(INPUT_DIR, FLOWLINE_FILE)
+    edges_df = pd.read_csv(path, encoding="utf-8-sig")
+
+    col_map = {
+        "fromnode":  ["FromNode", "FROMNODE", "from_node", "fnode"],
+        "tonode":    ["ToNode", "TONODE", "to_node", "tnode"],
+        "start_lon": ["Start_Lon", "START_LON", "startlon"],
+        "start_lat": ["Start_Lat", "START_LAT", "startlat"],
+        "end_lon":   ["End_Lon", "END_LON", "endlon"],
+        "end_lat":   ["End_Lat", "END_LAT", "endlat"],
+        "slope":     ["Slope", "SLOPE"],
+    }
+    resolved = resolve_columns(edges_df, col_map)
+    edges_df = rename_resolved(edges_df, resolved)
+    for req in ("fromnode", "tonode"):
+        if resolved[req] is None:
+            raise KeyError(f"Required column missing: {req}")
+
+    edges_df = edges_df.dropna(subset=["fromnode", "tonode"])
+    edges_df["fromnode"] = edges_df["fromnode"].astype(int)
+    edges_df["tonode"]   = edges_df["tonode"].astype(int)
+    if "slope" in edges_df.columns:
+        edges_df.loc[edges_df["slope"] < 0, "slope"] = np.nan
+        edges_df.loc[edges_df["slope"] > 1, "slope"] = np.nan
+
+    G = nx.DiGraph()
+    n_slope = 0
+    for fn, tn, slope in zip(
+            edges_df["fromnode"], edges_df["tonode"],
+            edges_df.get("slope", pd.Series(dtype=float))):
+        attrs = {"passability": 1.0}
+        if pd.notna(slope):
+            attrs["slope"] = float(slope)
+            if slope > SLOPE_BARRIER_THRESHOLD:
+                attrs["passability"] = max(0.0, 1.0 - slope / SLOPE_BARRIER_THRESHOLD)
+                n_slope += 1
+        G.add_edge(int(fn), int(tn), **attrs)
+
+    # edge midpoints for dam snapping
+    cc = ["start_lon", "start_lat", "end_lon", "end_lat"]
+    hc = edges_df[cc].notna().all(axis=1)
+    cdf = edges_df.loc[hc, ["fromnode", "tonode"] + cc].copy()
+    cdf["mid_lon"] = (cdf["start_lon"] + cdf["end_lon"]) / 2
+    cdf["mid_lat"] = (cdf["start_lat"] + cdf["end_lat"]) / 2
+    edge_coords = list(zip(cdf["mid_lon"], cdf["mid_lat"],
+                           cdf["fromnode"].astype(int), cdf["tonode"].astype(int)))
+
+    largest_cc = max(nx.weakly_connected_components(G), key=len)
+    G_main = G.subgraph(largest_cc).copy()
+    return G, G_main, edge_coords, n_slope
+
+
+def snap_dams(G_main, edge_coords):
+    from scipy.spatial import cKDTree
+    paths = [os.path.join(INPUT_DIR, DAM_FILE),
+             os.path.join(INPUT_DIR, DAM_FILE_ALT),
+             os.path.join(os.path.dirname(INPUT_DIR), DAM_FILE),
+             os.path.join(os.path.dirname(INPUT_DIR), DAM_FILE_ALT)]
+    found = next((p for p in paths if os.path.isfile(p)), None)
+    if found is None:
+        print("  WARNING: no dam file found; SI reflects slope barriers only")
+        return 0
+
+    dams = pd.read_csv(found, encoding="latin-1")
+    dams.columns = [c.strip().lower() for c in dams.columns]
+    dams = dams.loc[:, ~dams.columns.duplicated(keep="first")].copy()
+    for c in ("latitude", "longitude"):
+        if c in dams.columns:
+            dams[c] = pd.to_numeric(dams[c], errors="coerce")
+    if "all" in os.path.basename(found).lower():
+        lons = [c[0] for c in edge_coords]
+        lats = [c[1] for c in edge_coords]
+        b = 0.1
+        s_lim, n_lim = min(lats) - b, max(lats) + b
+        w_lim, e_lim = min(lons) - b, max(lons) + b
+        dams = dams[
+            (dams["latitude"]  >= s_lim) & (dams["latitude"]  <= n_lim) &
+            (dams["longitude"] >= w_lim) & (dams["longitude"] <= e_lim)
+        ].copy()
+    dams = dams.dropna(subset=["latitude", "longitude"])
+    dams["height_ft"] = dams.apply(resolve_dam_height, axis=1)
+
+    pts = np.array([(c[0], c[1]) for c in edge_coords])
+    tree = cKDTree(pts)
+    n_dam_edges = 0
+    for _, dam in dams.iterrows():
+        k = min(DAM_SNAP_K_NEIGHBORS, len(pts))
+        _, idxs = tree.query([dam["longitude"], dam["latitude"]], k=k)
+        idxs = np.atleast_1d(idxs)
+        best_d, best = float("inf"), None
+        for ii in idxs:
+            elon, elat, fn, tn = edge_coords[ii]
+            dd = haversine_km(dam["longitude"], dam["latitude"], elon, elat)
+            if dd < best_d:
+                best_d, best = dd, (fn, tn)
+        if best and best_d <= DAM_SNAP_RADIUS_KM:
+            dp = compute_passability_from_height(dam["height_ft"])
+            if pd.isna(dp):
+                continue
+            fn, tn = best
+            if G_main.has_edge(fn, tn):
+                G_main[fn][tn]["passability"] = min(
+                    G_main[fn][tn].get("passability", 1.0), dp)
+                n_dam_edges += 1
+    return n_dam_edges
+
+
+# =============================================================================
+# MAIN
+# =============================================================================
+def main():
+    print("=" * 70)
+    print("Minimal-change SI  =  (V_c / V) x (1 - B / B_max)")
+    print("  (original 1/n_components factor REMOVED)")
+    print("=" * 70)
+
+    G, G_main, edge_coords, n_slope = build_network()
+    V       = G.number_of_nodes()
+    B_max   = G.number_of_edges()
+    V_c     = G_main.number_of_nodes()
+    n_dams  = snap_dams(G_main, edge_coords)
+    n_barrier_edges = sum(1 for _, _, d in G_main.edges(data=True)
+                          if d.get("passability", 1.0) < 1.0)
+
+    structural_completeness = V_c / V
+
+    # Compute SI under BOTH barrier definitions, side by side.
+    defs = {
+        "dams": (n_dams, "NID dams only"),
+        "all":  (n_barrier_edges, "all reduced-passability edges (dams + slope)"),
+    }
+    results = {}
+    for name, (B, desc) in defs.items():
+        barrier_term = 1.0 - B / B_max
+        SI = structural_completeness * barrier_term
+        results[name] = {"B": B, "desc": desc,
+                         "barrier_term": barrier_term, "SI": SI}
+
+    print(f"\n  V (total nodes)          = {V:,}")
+    print(f"  V_c (main component)     = {V_c:,}")
+    print(f"  B_max (total edges)      = {B_max:,}")
+    print(f"  NID dams snapped         = {n_dams:,}")
+    print(f"  slope barriers           = {n_slope:,}")
+    print(f"  all barrier edges        = {n_barrier_edges:,}")
+    print(f"\n  structural completeness  V_c/V = {structural_completeness:.4f}")
+    print("\n  " + "-" * 64)
+    print("  {:<6s} {:>8s}  {:>14s}  {:>10s}".format("def", "B", "1 - B/B_max", "SI"))
+    print("  " + "-" * 64)
+    for name in ("dams", "all"):
+        r = results[name]
+        mark = "  <- REPORTED" if name == REPORTED_DEFINITION else ""
+        print("  {:<6s} {:>8,}  {:>14.6f}  {:>10.6f}{}".format(
+            name, r["B"], r["barrier_term"], r["SI"], mark))
+    print("  " + "-" * 64)
+    print(f"\n  (the original 1/n_components factor has been removed; "
+          f"the superseded value is not embedded here)")
+    print(f"  Reporting the '{REPORTED_DEFINITION}' definition; "
+          f"both shown above for transparency.")
+
+    rep = results[REPORTED_DEFINITION]
+
+    # ------------------------------------------------------------------
+    # Computed-values table. Every value below is computed from the network
+    # in this run. No manuscript values are embedded -- compare these against
+    # the manuscript by eye (or against connectivity_scalars.json provenance).
+    # ------------------------------------------------------------------
+    rows = [
+        ("Total nodes",          f"{V:,}",                                          "Stream confluences"),
+        ("Total edges",          f"{B_max:,}",                                      "Stream reaches"),
+        ("Main component",       f"{V_c:,} ({100*structural_completeness:.1f}%)",   "Structurally connected"),
+        ("NID dams snapped",     f"{n_dams:,}",                                     "Anthropogenic barriers"),
+        ("Slope barriers",       f"{n_slope:,}",                                    "Natural barriers (>8% gradient)"),
+        ("SI (dams def.)",       f"{results['dams']['SI']:.4f}",                    "barrier term = dams / edges"),
+        ("SI (all-barrier def.)",f"{results['all']['SI']:.4f}",                     "barrier term = all barriers / edges"),
+    ]
+    w0 = max(len(r[0]) for r in rows)
+    w1 = max(len(r[1]) for r in rows)
+    print("\n  " + "=" * 70)
+    print("  COMPUTED VALUES (this run -- no manuscript values embedded)")
+    print("  " + "=" * 70)
+    print(f"  {'Metric':<{w0}}  {'Value':<{w1}}  Note")
+    print("  " + "-" * 70)
+    for m, v, note in rows:
+        print(f"  {m:<{w0}}  {v:<{w1}}  {note}")
+    print("  " + "-" * 70)
+    print(f"  REPORTED SI = {rep['SI']:.4f}  (definition: '{REPORTED_DEFINITION}')")
+    print("  Compare each value above against the manuscript yourself;")
+    print("  the script does not store or assert manuscript numbers.")
+    print("  " + "=" * 70)
+
+    payload = {
+        "SI": float(rep["SI"]),
+        "SI_reported_definition": REPORTED_DEFINITION,
+        "SI_structural_completeness": float(structural_completeness),
+        "SI_barrier_term": float(rep["barrier_term"]),
+        "SI_dams_definition": float(results["dams"]["SI"]),
+        "SI_all_definition": float(results["all"]["SI"]),
+        "V_total_nodes": int(V),
+        "V_connected_nodes": int(V_c),
+        "B_max_edges": int(B_max),
+        "n_dams_snapped": int(n_dams),
+        "n_slope_barriers": int(n_slope),
+        "n_all_barrier_edges": int(n_barrier_edges),
+        "formula": "SI = (V_c/V) * (1 - B/B_max)",
+        "change_from_original": "removed 1/n_components factor; all else identical",
+        "script": "recompute_SI_minimal.py",
+        "generated_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    with open(OUT_JSON, "w") as f:
+        json.dump(payload, f, indent=2)
+    print(f"\n  Wrote {OUT_JSON}")
+
+
+if __name__ == "__main__":
+    main()

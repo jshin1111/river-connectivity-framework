@@ -1,0 +1,618 @@
+#!/usr/bin/env python3
+"""
+
+import os
+import warnings
+from datetime import datetime, timezone, timedelta
+
+import numpy as np
+import pandas as pd
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+import matplotlib.colors as mcolors
+from matplotlib.collections import LineCollection
+from matplotlib.colors import Normalize, TwoSlopeNorm, LinearSegmentedColormap
+from matplotlib.lines import Line2D
+from mpl_toolkits.axes_grid1.inset_locator import inset_axes
+
+warnings.filterwarnings("ignore")
+
+# =============================================================================
+# CONFIGURATION  — edit these paths for your environment
+# =============================================================================
+KST = timezone(timedelta(hours=9))
+
+INPUT_DIR     = "/gpfs/home/s258630/R/Node and edge/input"
+OUTPUT_DIR    = "/gpfs/home/s258630/R/Node and edge/output/figures"
+FLOWLINE_FILE = "full_hu4_1401_with_coords.csv"
+DAM_FILE      = "NID_dams_hu4_1401.csv"
+DPI           = 300
+SHOW_FIGURE   = True   # True = display inline; False = save only
+
+# ── Ecological parameters (must match manuscript Methods) ──────────────
+COLDWATER_THRESHOLD = 20.0
+OPTIMAL_TEMP_MIN    = 10.0
+OPTIMAL_TEMP_MAX    = 16.0
+TEMP_LAPSE_RATE     = 6.5e-3
+BASE_TEMP_AT_1500M  = 18.0
+TEMP_CLIP_MIN       = 2.0
+TEMP_CLIP_MAX       = 30.0
+
+DAM_HEIGHT_PRIORITY  = ["nid_height", "dam_height", "hydraulic_height"]
+DAM_SNAP_RADIUS_KM   = 1.0
+EXPECTED_DAM_COUNT   = 267
+
+MIN_COORD_COVERAGE   = 0.90
+MIN_ELEV_COVERAGE    = 0.80
+
+# ── Global font sizes ──────────────────────────────────────────────────
+FS_TITLE     = 24   # panel label "(A)" / "(B)"
+FS_AXIS      = 20   # axis labels
+FS_TICK      = 17   # tick labels
+FS_LEGEND    = 16   # legend text
+FS_ANNOT     = 15   # in-panel annotation boxes / stats
+FS_CBAR      = 18   # colorbar label
+FS_INSET_AX  = 14   # inset axis labels
+FS_INSET_TK  = 13   # inset tick labels
+
+
+# =============================================================================
+# HELPER FUNCTIONS  (unchanged from original)
+# =============================================================================
+def resolve_column(df, canonical, aliases=None):
+    cols_lower = {c.strip().strip("\ufeff").lower(): c for c in df.columns}
+    if canonical.lower() in cols_lower:
+        return cols_lower[canonical.lower()]
+    for alias in (aliases or []):
+        if alias.lower() in cols_lower:
+            return cols_lower[alias.lower()]
+    return None
+
+
+def resolve_columns(df, mapping):
+    return {k: resolve_column(df, k, v) for k, v in mapping.items()}
+
+
+def rename_resolved(df, resolved):
+    rename_map = {v: k for k, v in resolved.items() if v and v != k}
+    return df.rename(columns=rename_map)
+
+
+def estimate_stream_temperature(elevation_m, drainage_area_km2):
+    return (
+        BASE_TEMP_AT_1500M
+        - TEMP_LAPSE_RATE * (elevation_m - 1500.0)
+        + 1.5 * np.log10(drainage_area_km2 + 1.0)
+    )
+
+
+def resolve_dam_height(row):
+    for col in DAM_HEIGHT_PRIORITY:
+        val = row.get(col, np.nan)
+        if pd.notna(val) and val > 0:
+            return float(val)
+    return np.nan
+
+
+def save_figure(fig, base_name):
+    png_path = os.path.join(OUTPUT_DIR, base_name + ".png")
+    pdf_path = os.path.join(OUTPUT_DIR, base_name + ".pdf")
+    try:
+        fig.savefig(png_path, dpi=DPI, bbox_inches="tight", facecolor="white")
+        fig.savefig(pdf_path,           bbox_inches="tight", facecolor="white")
+        print(f"  ✅ Saved  PNG: {png_path}")
+        print(f"           PDF: {pdf_path}")
+    except Exception as exc:
+        print(f"  ⚠ Could not save {base_name}: {exc}")
+
+
+# =============================================================================
+# BUILD THE TWO-SEGMENT DIVERGING COLORMAP CENTRED AT 20 °C
+# =============================================================================
+def make_split_cmap(t_min, t_max, pivot=20.0):
+    """
+    Below pivot  → deep blue → steel blue (cold water, no white)
+    Above pivot  → orange    → deep red   (warm water, no white)
+    Boundary kept saturated so no reaches appear white.
+    Cold side uses many stops for differentiation (96 %+ of data lives here).
+    """
+    cold_colors = [
+        "#08306b",  # deep navy  (very cold, ~2 °C)
+        "#08519c",
+        "#2171b5",
+        "#4292c6",
+        "#6baed6",
+        "#2c7fb8",  # medium blue (near 20 °C — still clearly blue, no white)
+    ]
+    warm_colors = [
+        "#f16913",  # saturated orange (just above 20 °C — clearly distinct)
+        "#d94801",
+        "#a63603",
+        "#7f2704",  # deep maroon (very warm)
+    ]
+
+    # Fraction of the colour range occupied by the cold/warm side
+    frac_cold = (pivot - t_min) / (t_max - t_min)
+    frac_warm = 1.0 - frac_cold
+
+    # Build a piecewise-linear cmap
+    n_cold = max(2, int(256 * frac_cold))
+    n_warm = max(2, int(256 * frac_warm))
+
+    cold_cmap = LinearSegmentedColormap.from_list("cold", cold_colors, N=n_cold)
+    warm_cmap = LinearSegmentedColormap.from_list("warm", warm_colors, N=n_warm)
+
+    cold_vals = cold_cmap(np.linspace(0, 1, n_cold))
+    warm_vals = warm_cmap(np.linspace(0, 1, n_warm))
+
+    combined = np.vstack([cold_vals, warm_vals])
+    return LinearSegmentedColormap.from_list("split_20C", combined, N=512)
+
+
+# =============================================================================
+# MAIN
+# =============================================================================
+def main():
+    FLOWLINE_PATH = os.path.join(INPUT_DIR, FLOWLINE_FILE)
+    DAM_PATH      = os.path.join(INPUT_DIR, DAM_FILE)
+
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+    print("=" * 70)
+    print("FIGURE 1 (SEPARATE PANELS): Temperature & Barrier Distribution")
+    print("Upper Colorado River Basin (HUC4 1401)")
+    print("=" * 70)
+    print(f"Time: {datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S KST')}")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 1: LOAD & VALIDATE FLOWLINE DATA
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[1/5] Loading stream network data...")
+
+    if not os.path.isfile(FLOWLINE_PATH):
+        raise FileNotFoundError(f"Flowline file not found: {FLOWLINE_PATH}")
+
+    edges_df = pd.read_csv(FLOWLINE_PATH, encoding="utf-8-sig")
+
+    col_map = {
+        "fromnode":   ["FromNode", "FROMNODE", "from_node", "FROM_NODE"],
+        "tonode":     ["ToNode",   "TONODE",   "to_node",   "TO_NODE"],
+        "start_lon":  ["Start_Lon", "START_LON", "startlon", "from_lon", "FROM_LON"],
+        "start_lat":  ["Start_Lat", "START_LAT", "startlat", "from_lat", "FROM_LAT"],
+        "end_lon":    ["End_Lon",   "END_LON",   "endlon",   "to_lon",   "TO_LON"],
+        "end_lat":    ["End_Lat",   "END_LAT",   "endlat",   "to_lat",   "TO_LAT"],
+        "lengthkm":   ["LengthKM", "LENGTHKM", "length_km", "Shape_Length"],
+        "totdasqkm":  ["TotDASqKm", "TOTDASQKM", "tot_da_sq_km"],
+        "maxelevsmo": ["MaxElevSmo", "MAXELEVSMO", "max_elev_smo", "MAXELEVRAW"],
+        "minelevsmo": ["MinElevSmo", "MINELEVSMO", "min_elev_smo", "MINELEVRAW"],
+        "slope":      ["Slope", "SLOPE"],
+        "streamorde": ["StreamOrde", "STREAMORDE", "stream_order", "StreamOrder"],
+    }
+
+    resolved = resolve_columns(edges_df, col_map)
+    edges_df = rename_resolved(edges_df, resolved)
+
+    print("\n  Column resolution:")
+    missing_critical = []
+    for canonical, actual in resolved.items():
+        status = f"→ '{actual}'" if actual else "✗ NOT FOUND"
+        print(f"    {canonical:<15s} {status}")
+        if actual is None and canonical in ("fromnode", "tonode"):
+            missing_critical.append(canonical)
+
+    if missing_critical:
+        raise KeyError(
+            f"Cannot find required column(s): {missing_critical}\n"
+            f"Available: {sorted(edges_df.columns.tolist())}"
+        )
+
+    edges_df = edges_df.dropna(subset=["fromnode", "tonode"])
+    edges_df["fromnode"] = edges_df["fromnode"].astype(int)
+    edges_df["tonode"]   = edges_df["tonode"].astype(int)
+
+    n_total    = len(edges_df)
+    coord_cols = ["start_lon", "start_lat", "end_lon", "end_lat"]
+
+    missing_coords = [c for c in coord_cols if c not in edges_df.columns]
+    if missing_coords:
+        raise KeyError(f"Missing coordinate columns: {missing_coords}")
+
+    if "slope" in edges_df.columns:
+        edges_df.loc[(edges_df["slope"] < 0) | (edges_df["slope"] > 1), "slope"] = np.nan
+    if "totdasqkm" in edges_df.columns:
+        edges_df.loc[edges_df["totdasqkm"] < 0, "totdasqkm"] = np.nan
+    for elev_col in ("maxelevsmo", "minelevsmo"):
+        if elev_col in edges_df.columns:
+            edges_df[elev_col] = edges_df[elev_col] / 100.0
+            edges_df.loc[edges_df[elev_col] < 0, elev_col] = np.nan
+
+    print(f"\n  Loaded {n_total:,} flowlines")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 2: ESTIMATE STREAM TEMPERATURES
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[2/5] Estimating stream temperatures...")
+
+    edges_df["mean_elev_m"] = np.nan
+    if "maxelevsmo" in edges_df.columns and "minelevsmo" in edges_df.columns:
+        edges_df["mean_elev_m"] = (
+            edges_df["maxelevsmo"] + edges_df["minelevsmo"]
+        ) / 2.0
+    if "totdasqkm" not in edges_df.columns:
+        edges_df["totdasqkm"] = np.nan
+
+    temp_mask    = edges_df["mean_elev_m"].notna() & edges_df["totdasqkm"].notna()
+    n_computable = temp_mask.sum()
+
+    edges_df["temperature"] = np.nan
+    edges_df.loc[temp_mask, "temperature"] = estimate_stream_temperature(
+        edges_df.loc[temp_mask, "mean_elev_m"].values,
+        edges_df.loc[temp_mask, "totdasqkm"].values,
+    )
+    edges_df["temperature"] = edges_df["temperature"].clip(TEMP_CLIP_MIN, TEMP_CLIP_MAX)
+
+    valid_temps = edges_df["temperature"].dropna()
+    n_valid     = len(valid_temps)
+    n_coldwater = (valid_temps <= COLDWATER_THRESHOLD).sum()
+    n_optimal   = (valid_temps.between(OPTIMAL_TEMP_MIN, OPTIMAL_TEMP_MAX)).sum()
+    n_warmwater = (valid_temps > COLDWATER_THRESHOLD).sum()
+
+    print(f"  Computed for {n_computable:,} / {n_total:,} edges")
+    print(f"  Range: {valid_temps.min():.1f}°C – {valid_temps.max():.1f}°C  |  "
+          f"Mean: {valid_temps.mean():.1f}°C  |  Median: {valid_temps.median():.1f}°C")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 3: LOAD NID DAM DATA
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[3/5] Loading NID dam data...")
+
+    dams_df = pd.DataFrame()
+    lat_col = lon_col = None
+
+    if not os.path.isfile(DAM_PATH):
+        print(f"  ⚠ Dam file not found: {DAM_PATH}")
+    else:
+        dams_df = pd.read_csv(DAM_PATH)
+        dams_df.columns = [c.strip().lower() for c in dams_df.columns]
+
+        lat_col = next((c for c in dams_df.columns if c == "latitude"),  None)
+        lon_col = next((c for c in dams_df.columns if c == "longitude"), None)
+        if not lat_col or not lon_col:
+            raise KeyError(f"Dam file needs latitude/longitude. "
+                           f"Available: {sorted(dams_df.columns.tolist())}")
+
+        dams_df = dams_df.dropna(subset=[lat_col, lon_col])
+
+        if "operational_status" in dams_df.columns:
+            op_mask = (
+                dams_df["operational_status"].str.upper().isin(["", "OPERATIONAL", "O"])
+                | dams_df["operational_status"].isna()
+            )
+            dams_df = dams_df[op_mask]
+
+        dams_df["height_m"] = dams_df.apply(resolve_dam_height, axis=1)
+
+        if dams_df["height_m"].notna().sum() > 0:
+            med_raw = dams_df["height_m"].median()
+            if med_raw > 15:
+                dams_df["height_m"] = dams_df["height_m"] * 0.3048
+                print(f"  Heights appear to be in feet (median={med_raw:.1f}); converted.")
+
+        print(f"  Loaded {len(dams_df)} dams  |  "
+              f"median height: {dams_df['height_m'].median():.1f} m")
+        if len(dams_df) != EXPECTED_DAM_COUNT:
+            print(f"  ⚠ Expected {EXPECTED_DAM_COUNT} dams, found {len(dams_df)}")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 4: PREPARE PLOT DATA
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[4/5] Preparing plot data...")
+
+    plot_mask = (
+        edges_df[coord_cols].notna().all(axis=1) & edges_df["temperature"].notna()
+    )
+    plot_df = edges_df.loc[plot_mask].copy()
+    n_plot  = len(plot_df)
+    print(f"  Plottable edges: {n_plot:,} / {n_total:,}")
+
+    # Split into warm (> 20 °C) and cold (≤ 20 °C) for layered drawing
+    cold_mask = plot_df["temperature"] <= COLDWATER_THRESHOLD
+    warm_df   = plot_df.loc[~cold_mask]
+    cold_df   = plot_df.loc[ cold_mask]
+
+    def make_segments(df):
+        return np.column_stack([
+            df["start_lon"].values, df["start_lat"].values,
+            df["end_lon"].values,   df["end_lat"].values,
+        ]).reshape(-1, 2, 2)
+
+    all_lons = np.concatenate([plot_df["start_lon"].values, plot_df["end_lon"].values])
+    all_lats = np.concatenate([plot_df["start_lat"].values, plot_df["end_lat"].values])
+    BBOX = dict(
+        west=all_lons.min(), east=all_lons.max(),
+        south=all_lats.min(), north=all_lats.max(),
+    )
+
+    t_min = float(valid_temps.min())
+    t_max = float(valid_temps.max())
+
+    # ── Diverging colormap hard-centred at 20 °C ──────────────────────
+    cmap = make_split_cmap(t_min, t_max, pivot=COLDWATER_THRESHOLD)
+    norm = Normalize(vmin=t_min, vmax=t_max)
+
+    mpl.rcParams.update({
+        "font.family":    "sans-serif",
+        "font.size":      FS_TICK,   # global base — all unset text inherits this
+        "axes.titlesize": FS_TITLE,
+        "axes.labelsize": FS_AXIS,
+        "xtick.labelsize": FS_TICK,
+        "ytick.labelsize": FS_TICK,
+        "legend.fontsize": FS_LEGEND,
+        "axes.linewidth": 1.2,
+    })
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 5A: PANEL A — Spatial Temperature Map
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[5/5] Creating figures...")
+    print("\n  ── Panel A: Spatial temperature map ──")
+
+    fig_a, ax_map = plt.subplots(figsize=(13, 11))
+
+    # Layer 1: warm reaches (drawn first, underneath)
+    if len(warm_df) > 0:
+        lc_warm = LineCollection(
+            make_segments(warm_df),
+            array=warm_df["temperature"].values,
+            cmap=cmap, norm=norm,
+            linewidths=0.45, alpha=0.80,
+        )
+        ax_map.add_collection(lc_warm)
+
+    # Layer 2: coldwater reaches (drawn on top, slightly thicker + opaque)
+    if len(cold_df) > 0:
+        lc_cold = LineCollection(
+            make_segments(cold_df),
+            array=cold_df["temperature"].values,
+            cmap=cmap, norm=norm,
+            linewidths=0.80, alpha=0.95,
+            zorder=3,
+        )
+        ax_map.add_collection(lc_cold)
+
+    # Use lc_cold if it exists for the colorbar scalar-mappable, else lc_warm
+    sm_ref = lc_cold if len(cold_df) > 0 else lc_warm
+
+    # ── Colorbar — anchored to axes height via make_axes_locatable ────
+    from mpl_toolkits.axes_grid1 import make_axes_locatable
+    divider = make_axes_locatable(ax_map)
+    cax = divider.append_axes("right", size="4%", pad=0.12)
+    cbar = plt.colorbar(sm_ref, cax=cax)
+    cbar.set_label("Estimated Temperature (°C)", fontsize=FS_CBAR, labelpad=10)
+    cbar.ax.tick_params(labelsize=FS_TICK)
+
+    # Force clean tick set including 20 °C; exclude values outside data range
+    desired_ticks = [t for t in [5, 10, 15, COLDWATER_THRESHOLD, 25, 30]
+                     if t_min <= t <= t_max]
+    # Always include data min/max rounded to nearest 1
+    desired_ticks = sorted(set(desired_ticks))
+    cbar.set_ticks(desired_ticks)
+    tick_labels = [f"{t:.0f}" for t in desired_ticks]
+    cbar.set_ticklabels(tick_labels)
+
+    # Dashed line at 20 °C — use DATA coordinate (colorbar y-axis = vmin..vmax)
+    # Must be placed AFTER set_ticks so axis limits are stable
+    cbar.ax.axhline(y=COLDWATER_THRESHOLD, color="black", ls="--", lw=2.2, zorder=5)
+
+    # Bold + enlarge the 20 °C tick label
+    for lbl, tick_val in zip(cbar.ax.get_yticklabels(), desired_ticks):
+        if tick_val == COLDWATER_THRESHOLD:
+            lbl.set_fontweight("bold")
+            lbl.set_fontsize(FS_TICK + 2)
+
+    # ── Dam overlay ───────────────────────────────────────────────────
+    if len(dams_df) > 0:
+        dam_lons    = dams_df[lon_col].values
+        dam_lats    = dams_df[lat_col].values
+        dam_heights = dams_df["height_m"].fillna(dams_df["height_m"].median()).values
+        h_min, h_max = np.nanmin(dam_heights), np.nanmax(dam_heights)
+        dam_sizes = (
+            18 + 90 * (dam_heights - h_min) / (h_max - h_min)
+            if h_max > h_min else np.full_like(dam_heights, 35)
+        )
+        ax_map.scatter(
+            dam_lons, dam_lats, s=dam_sizes,
+            c="red", marker="^", edgecolors="darkred",
+            linewidths=0.6, alpha=0.90, zorder=6,
+        )
+
+        dam_legend = [
+            Line2D([0], [0], marker="^", color="w", markerfacecolor="red",
+                   markeredgecolor="darkred", markersize=7,  label="Dam < 5 m"),
+            Line2D([0], [0], marker="^", color="w", markerfacecolor="red",
+                   markeredgecolor="darkred", markersize=11, label="Dam > 15 m"),
+        ]
+        ax_map.legend(
+            handles=dam_legend, loc="lower left",
+            fontsize=FS_LEGEND, framealpha=0.92,
+            edgecolor="0.5", handletextpad=0.5,
+        )
+
+    # ── 20 °C threshold legend entry ──────────────────────────────────
+    threshold_patch = Line2D(
+        [0], [0], color="#2171b5", lw=2.0,
+        label=f"Coldwater reach (≤ {COLDWATER_THRESHOLD:.0f} °C)",
+    )
+    # Add to existing legend or create new one
+    handles, labels = ax_map.get_legend_handles_labels()
+    handles = [threshold_patch] + handles
+    labels  = [threshold_patch.get_label()] + labels
+    ax_map.legend(
+        handles=handles, labels=labels,
+        loc="lower left", fontsize=FS_LEGEND,
+        framealpha=0.92, edgecolor="0.5", handletextpad=0.5,
+    )
+
+    buf = 0.08
+    ax_map.set_xlim(BBOX["west"] - buf, BBOX["east"] + buf)
+    ax_map.set_ylim(BBOX["south"] - buf, BBOX["north"] + buf)
+    ax_map.set_xlabel("Longitude", fontsize=FS_AXIS)
+    ax_map.set_ylabel("Latitude",  fontsize=FS_AXIS)
+    ax_map.set_title("(A)", fontsize=FS_TITLE, loc="left", pad=10, fontweight="bold")
+    # set_aspect intentionally omitted: conflicts with make_axes_locatable,
+    # causing the colorbar to exceed the axes height.
+    ax_map.tick_params(labelsize=FS_TICK)
+
+    cold_pct = 100 * n_coldwater / n_valid if n_valid > 0 else 0
+    info_lines = [
+        f"n = {n_plot:,} reaches",
+        f"Coldwater (≤ 20 °C): {cold_pct:.1f}%",
+    ]
+    if len(dams_df) > 0:
+        info_lines.append(f"{len(dams_df)} NID dams")
+    ax_map.text(
+        0.03, 0.97, "\n".join(info_lines),
+        transform=ax_map.transAxes, fontsize=FS_ANNOT, va="top",
+        bbox=dict(boxstyle="round,pad=0.4", fc="white", ec="0.5", alpha=0.92),
+    )
+
+    fig_a.tight_layout()
+    save_figure(fig_a, "Figure1A_temperature_map")
+    if SHOW_FIGURE:
+        plt.show()
+    else:
+        plt.close(fig_a)
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 5B: PANEL B — Temperature Histogram + Dam Inset
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n  ── Panel B: Temperature histogram ──")
+
+    fig_b, ax_hist = plt.subplots(figsize=(11, 7))
+
+    # ── Histogram bars coloured by the same diverging cmap ────────────
+    # Compute bin centres and apply cmap so each bar reflects its temperature
+    n_bins = 50
+    bin_vals, bin_edges = np.histogram(valid_temps, bins=n_bins)
+    bin_centres = (bin_edges[:-1] + bin_edges[1:]) / 2
+
+    bar_colors = cmap(norm(bin_centres))
+    ax_hist.bar(
+        bin_centres, bin_vals,
+        width=np.diff(bin_edges), align="center",
+        color=bar_colors, edgecolor="white", linewidth=0.4,
+        alpha=0.92,
+    )
+
+    # ── Optimal range shading ─────────────────────────────────────────
+    ax_hist.axvspan(
+        OPTIMAL_TEMP_MIN, OPTIMAL_TEMP_MAX,
+        color="#2ca02c", alpha=0.22, zorder=0,
+        label=f"Optimal range ({OPTIMAL_TEMP_MIN}–{OPTIMAL_TEMP_MAX} °C)",
+    )
+
+    # ── 20 °C threshold line — thick, prominent ───────────────────────
+    ax_hist.axvline(
+        COLDWATER_THRESHOLD, color="black", ls="--", lw=2.5, zorder=5,
+        label=f"Coldwater threshold ({COLDWATER_THRESHOLD:.0f} °C)",
+    )
+
+    # Arrow annotation pointing to the threshold line
+    y_arrow_top = bin_vals.max() * 0.85
+    ax_hist.annotate(
+        f"20 °C\nthreshold",
+        xy=(COLDWATER_THRESHOLD, y_arrow_top * 0.55),
+        xytext=(COLDWATER_THRESHOLD + (t_max - t_min) * 0.08, y_arrow_top),
+        fontsize=FS_ANNOT + 1, fontweight="bold", ha="left",
+        arrowprops=dict(arrowstyle="-|>", color="black", lw=2.0),
+        bbox=dict(boxstyle="round,pad=0.4", fc="lightyellow",
+                  ec="black", alpha=0.90),
+    )
+
+    # ── Legend ────────────────────────────────────────────────────────
+    handles, labels = ax_hist.get_legend_handles_labels()
+    ax_hist.legend(
+        handles=handles, labels=labels,
+        loc="upper left", fontsize=FS_LEGEND,
+        framealpha=0.92, edgecolor="0.5", handlelength=1.8,
+    )
+
+    # ── Stats box ─────────────────────────────────────────────────────
+    stats_text = (
+        f"Mean      {valid_temps.mean():.1f} °C\n"
+        f"Median    {valid_temps.median():.1f} °C\n"
+        f"Coldwater {100*n_coldwater/n_valid:.1f}%  (≤ 20 °C)\n"
+        f"Optimal   {100*n_optimal/n_valid:.1f}%  ({OPTIMAL_TEMP_MIN}–{OPTIMAL_TEMP_MAX} °C)"
+    )
+    ax_hist.text(
+        0.03, 0.55, stats_text,
+        transform=ax_hist.transAxes, fontsize=FS_ANNOT,
+        va="top", ha="left", family="monospace",
+        bbox=dict(boxstyle="round,pad=0.4", fc="white", ec="0.5", alpha=0.92),
+    )
+
+    ax_hist.set_xlabel("Estimated Summer Temperature (°C)", fontsize=FS_AXIS)
+    ax_hist.set_ylabel("Number of Stream Reaches",          fontsize=FS_AXIS)
+    ax_hist.set_title("(B)", fontsize=FS_TITLE, loc="left", pad=10, fontweight="bold")
+    ax_hist.set_xlim(t_min - 0.5, t_max + 0.5)
+    ax_hist.set_ylim(0, bin_vals.max() * 1.18)
+    ax_hist.yaxis.grid(True, ls="--", alpha=0.30)
+    ax_hist.set_axisbelow(True)
+    ax_hist.tick_params(labelsize=FS_TICK)
+
+    # ── Inset: dam height distribution ───────────────────────────────
+    if len(dams_df) > 0 and dams_df["height_m"].notna().sum() > 0:
+        ax_inset = inset_axes(
+            ax_hist, width="42%", height="40%",
+            loc="center right",
+            bbox_to_anchor=(-0.01, 0.06, 1.0, 1.0),
+            bbox_transform=ax_hist.transAxes,
+        )
+        dam_h = dams_df["height_m"].dropna()
+        ax_inset.hist(dam_h, bins=25, color="#e6550d", alpha=0.82,
+                      edgecolor="white", linewidth=0.5)
+        ax_inset.axvline(dam_h.median(), color="black", ls="--", lw=1.5)
+        ax_inset.text(
+            0.95, 0.90,
+            f"n = {len(dam_h)}\nmedian = {dam_h.median():.1f} m",
+            transform=ax_inset.transAxes, fontsize=FS_INSET_AX,
+            va="top", ha="right",
+            bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="0.5", alpha=0.88),
+        )
+        ax_inset.set_xlabel("Dam Height (m)", fontsize=FS_INSET_AX)
+        ax_inset.set_ylabel("Count",          fontsize=FS_INSET_AX)
+        ax_inset.tick_params(labelsize=FS_INSET_TK)
+        ax_inset.yaxis.grid(True, ls="--", alpha=0.25)
+        ax_inset.set_axisbelow(True)
+        for spine in ax_inset.spines.values():
+            spine.set_edgecolor("0.4")
+            spine.set_linewidth(0.8)
+
+    fig_b.tight_layout()
+    save_figure(fig_b, "Figure1B_temperature_histogram")
+    if SHOW_FIGURE:
+        plt.show()
+    else:
+        plt.close(fig_b)
+
+    # ─────────────────────────────────────────────────────────────────────
+    # SUMMARY
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n" + "=" * 70)
+    print("SUMMARY")
+    print("=" * 70)
+    print(f"  Stream reaches (plottable): {n_plot:,} / {n_total:,}")
+    print(f"  Temperature  range:  {valid_temps.min():.1f} – {valid_temps.max():.1f} °C")
+    print(f"  Mean (±SD):  {valid_temps.mean():.1f} °C (±{valid_temps.std():.1f} °C)")
+    print(f"  Median:      {valid_temps.median():.1f} °C")
+    print(f"  Coldwater:   {n_coldwater:,} ({100*n_coldwater/n_valid:.1f}%)")
+    print(f"  Optimal:     {n_optimal:,}  ({100*n_optimal/n_valid:.1f}%)")
+    if len(dams_df) > 0:
+        dam_h = dams_df["height_m"].dropna()
+        print(f"  Dams:        {len(dams_df)}  |  height {dam_h.min():.1f}–{dam_h.max():.1f} m"
+              f"  |  median {dam_h.median():.1f} m")
+    print("=" * 70)
+
+
+if __name__ == "__main__":
+    main()

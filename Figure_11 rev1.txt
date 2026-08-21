@@ -1,0 +1,938 @@
+#!/usr/bin/env python3
+"""
+
+import os
+import time
+import warnings
+from collections import defaultdict
+from datetime import datetime, timezone, timedelta
+from math import radians, sin, cos, sqrt, atan2
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+from matplotlib.collections import LineCollection
+from matplotlib.colors import Normalize
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch, Polygon as MplPolygon
+from scipy.spatial import cKDTree, ConvexHull
+
+import networkx as nx
+
+warnings.filterwarnings("ignore")
+
+# =============================================================================
+# CONFIGURATION
+# =============================================================================
+KST = timezone(timedelta(hours=9))
+
+INPUT_DIR     = "/gpfs/home/s258630/R/Node and edge/input"
+OUTPUT_DIR    = "/gpfs/home/s258630/R/Node and edge/output/figures"
+FLOWLINE_FILE = "full_hu4_1401_with_coords.csv"
+DAM_FILE      = "NID_dams_hu4_1401.csv"
+DAM_FILE_ALT  = "nid_dams_all.csv"
+DPI           = 500
+SHOW_FIGURE   = True
+
+COLDWATER_THRESHOLD  = 20.0     # °C — Isaak et al. 2017
+OPTIMAL_TEMP_MIN     = 10.0     # °C — Isaak et al. 2017
+OPTIMAL_TEMP_MAX     = 16.0     # °C — Isaak et al. 2017
+TEMP_LAPSE_RATE      = 6.5e-3  # °C/m — Barry & Chorley 2003
+BASE_TEMP_AT_1500M   = 18.0     # °C — Isaak et al. 2017
+# ⚠ coefficient 1.5 in estimate_stream_temperature — cite Isaak et al. 2017 Table 2
+TEMP_CLIP_MIN        = 2.0      # °C — physical lower bound
+TEMP_CLIP_MAX        = 30.0     # °C — FIX 2: was 35; aligned with supplementary script
+
+SLOPE_BARRIER_THRESHOLD = 0.08  # — Kemp & O'Hanley 2010
+DAM_SNAP_RADIUS_KM      = 1.0
+DAM_SNAP_K_NEIGHBORS    = 8
+DAM_HEIGHT_PRIORITY     = ["nid_height", "dam_height", "hydraulic_height"]
+
+MAX_FISH_MOVEMENT_KM   = 50.0   # km — Noonan et al. 2012; Radinger & Wolter 2014
+DISPERSAL_SCALE_LAMBDA = 20.0   # km — Isaak et al. 2014
+HCI_SAMPLE_SIZE        = 5000   # FIX 3: was 2000; aligned with supplementary script
+
+WARMING_SCENARIOS = [0, 1, 2, 3]
+SCENARIO_LABELS   = ["Current", "+1 °C", "+2 °C", "+3 °C"]
+SCENARIO_COLORS   = ["#2166ac", "#fee090", "#fdae61", "#d73027"]
+
+CATCHMENT_MIN_DA_KM2 = 500
+CATCHMENT_MIN_NODES  = 50
+CATCHMENT_TOP_N      = 10
+
+ELEV_BINS   = [1500, 2000, 2500, 3000, 3500, 4000, 4500]
+ELEV_LABELS = ["1500–2000", "2000–2500", "2500–3000",
+               "3000–3500", "3500–4000", "4000+"]
+
+EXPECTED_DAM_COUNT = 267
+
+# =============================================================================
+# FONT SIZE CONSTANTS  — v3: all increased ~×1.4 vs v2
+# Edit these constants to adjust all panels uniformly.
+# =============================================================================
+FS_SUPTITLE    = 28    # figure super-title
+FS_MAP_TITLE   = 24    # (A1)–(A4) map panel titles
+FS_PANEL_TITLE = 25    # (B)–(E) panel titles
+FS_LABEL       = 22    # axis labels
+FS_TICK        = 20    # general tick labels
+FS_XTICKLABEL  = 20    # x-tick label strings
+FS_LEGEND      = 20    # all legends
+FS_CB_LABEL    = 20    # colorbar labels
+FS_CB_TICK     = 18    # colorbar tick labels
+FS_INLINE      = 21    # inline text inside bars (B)
+FS_LOSS_LABEL  = 21    # "−X.X%" loss label above bars (B)
+FS_ANNOT       = 18    # data annotations (C: endpoint labels)
+FS_BAR_VAL     = 18    # bar value labels (D)
+FS_XTICK_D     = 18    # elevation band x-tick labels (D)
+FS_ANNOT_BOX   = 18    # annotation box text (D)
+FS_E_INLINE    = 17    # "−Xpp" + elevation labels in Panel E
+FS_E_YTICK     = 18    # y-tick labels in Panel E
+FS_FOOTER      = 17    # footer metadata line
+
+
+# =============================================================================
+# HELPERS
+# =============================================================================
+def progress_bar(current, total, width=40, prefix="", t0=None):
+    frac   = current / max(total, 1)
+    filled = int(width * frac)
+    bar    = "█" * filled + "░" * (width - filled)
+    eta_str = ""
+    if t0 is not None and current > 0:
+        elapsed = time.time() - t0
+        eta     = elapsed / current * (total - current)
+        eta_str = f"  ETA {eta:.0f}s"
+    print(f"\r  {prefix}|{bar}| {current:,}/{total:,} ({frac*100:.0f}%){eta_str}",
+          end="", flush=True)
+    if current >= total:
+        print(f"  [{time.time()-t0:.1f}s]" if t0 else "")
+
+
+def resolve_column(df, canonical, aliases=None):
+    cols_lower = {c.strip().strip("\ufeff").lower(): c for c in df.columns}
+    if canonical.lower() in cols_lower:
+        return cols_lower[canonical.lower()]
+    for alias in (aliases or []):
+        if alias.lower() in cols_lower:
+            return cols_lower[alias.lower()]
+    return None
+
+
+def resolve_columns(df, mapping):
+    return {k: resolve_column(df, k, v) for k, v in mapping.items()}
+
+
+def rename_resolved(df, resolved):
+    rename_map = {actual: canonical
+                  for canonical, actual in resolved.items()
+                  if actual is not None and actual != canonical}
+    return df.rename(columns=rename_map)
+
+
+def estimate_stream_temperature(elevation_m, drainage_area_km2, warming=0.0):
+    return (BASE_TEMP_AT_1500M
+            - TEMP_LAPSE_RATE * (elevation_m - 1500.0)
+            + 1.5 * np.log10(drainage_area_km2 + 1.0)
+            + warming)
+
+
+def haversine_km(lon1, lat1, lon2, lat2):
+    R = 6371.0088
+    phi1, phi2 = radians(lat1), radians(lat2)
+    a = (sin((radians(lat2)-radians(lat1))/2)**2
+         + cos(phi1)*cos(phi2)*sin((radians(lon2)-radians(lon1))/2)**2)
+    return 2*R*atan2(sqrt(a), sqrt(1-a))
+
+
+def compute_passability_from_height(height_ft):
+    if pd.isna(height_ft) or height_ft <= 0:
+        return np.nan
+    h = height_ft * 0.3048
+    return 0.5 if h < 4.5 else (0.3 if h < 15 else 0.1)
+
+
+def resolve_dam_height(row):
+    for col in DAM_HEIGHT_PRIORITY:
+        val = row.get(col, np.nan)
+        if pd.notna(val) and val > 0:
+            return float(val)
+    return np.nan
+
+
+def qa_report(label, series, total):
+    if series is None or (isinstance(series, pd.Series) and series.empty):
+        print(f"    {label:<25s}: {'(column absent)':>8s}")
+        return
+    valid = series.notna().sum()
+    pct   = 100 * valid / total if total > 0 else 0
+    print(f"    {label:<25s}: {valid:>8,} / {total:,}  ({pct:5.1f}% valid)")
+
+
+# =============================================================================
+# MAIN
+# =============================================================================
+def main():
+    FLOWLINE_PATH = os.path.join(INPUT_DIR, FLOWLINE_FILE)
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+    print("=" * 70)
+    print("FIGURE 6: Climate Change Scenarios  [v3 — enlarged fonts]")
+    print("Upper Colorado River Basin (HUC4 1401)")
+    print("=" * 70)
+    print(f"Time: {datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S KST')}")
+    print(f"Scenarios: {', '.join(SCENARIO_LABELS)}")
+
+    # =================================================================
+    # STEP 1: LOAD & VALIDATE
+    # =================================================================
+    print("\n[1/9] Loading stream network data...")
+    t_step   = time.time()
+    edges_df = pd.read_csv(FLOWLINE_PATH, encoding="utf-8-sig")
+
+    col_map = {
+        "fromnode":   ["from_node","fnode"],
+        "tonode":     ["to_node","tnode"],
+        "lengthkm":   ["length_km","length"],
+        "totdasqkm":  ["totda_sqkm","drainage_area"],
+        "streamorde": ["stream_order","strahler"],
+        "slope":      [],
+        "maxelevsmo": ["max_elev_smooth","maxelev"],
+        "minelevsmo": ["min_elev_smooth","minelev"],
+        "start_lon":  ["startlon"],
+        "start_lat":  ["startlat"],
+        "end_lon":    ["endlon"],
+        "end_lat":    ["endlat"],
+    }
+    resolved = resolve_columns(edges_df, col_map)
+    edges_df = rename_resolved(edges_df, resolved)
+
+    for req in ["fromnode","tonode"]:
+        if resolved[req] is None:
+            raise ValueError(f"Column '{req}' not found")
+
+    edges_df = edges_df.dropna(subset=["fromnode","tonode"])
+    edges_df["fromnode"] = edges_df["fromnode"].astype(int)
+    edges_df["tonode"]   = edges_df["tonode"].astype(int)
+
+    for col in ["maxelevsmo","minelevsmo"]:
+        if col in edges_df.columns:
+            edges_df[col] = pd.to_numeric(edges_df[col], errors="coerce") / 100.0
+
+    if "maxelevsmo" in edges_df.columns and "minelevsmo" in edges_df.columns:
+        edges_df["mean_elev_m"] = (edges_df["maxelevsmo"]+edges_df["minelevsmo"])/2
+    else:
+        edges_df["mean_elev_m"] = np.nan
+
+    if "slope" in edges_df.columns:
+        edges_df["slope"] = pd.to_numeric(edges_df["slope"], errors="coerce")
+        edges_df.loc[edges_df["slope"]<0,"slope"] = np.nan
+        edges_df.loc[edges_df["slope"]>1,"slope"] = np.nan
+
+    n_total = len(edges_df)
+    print(f"  Loaded {n_total:,} flowlines")
+    for col in ["lengthkm","totdasqkm","slope","mean_elev_m","start_lon"]:
+        if col in edges_df.columns:
+            qa_report(col, edges_df[col], n_total)
+    print(f"  ✓ Step 1 done ({time.time()-t_step:.1f}s)")
+
+    # =================================================================
+    # STEP 2: BUILD GRAPH + BASELINE TEMPERATURES
+    # =================================================================
+    print("\n[2/9] Building graph & computing baseline temperatures...")
+    t_step = time.time()
+
+    G = nx.DiGraph()
+    node_coords = {}
+
+    for i in range(n_total):
+        row = edges_df.iloc[i]
+        fn, tn = int(row["fromnode"]), int(row["tonode"])
+        attrs = {}
+        for k, c in [("length","lengthkm"),("drainage_area","totdasqkm"),
+                     ("mean_elev_m","mean_elev_m")]:
+            if pd.notna(row.get(c)): attrs[k] = float(row[c])
+        if pd.notna(row.get("streamorde")): attrs["stream_order"] = int(row["streamorde"])
+        if pd.notna(row.get("slope")):      attrs["slope"]        = float(row["slope"])
+        if pd.notna(row.get("start_lon")) and pd.notna(row.get("start_lat")):
+            attrs["start_lon"] = float(row["start_lon"])
+            attrs["start_lat"] = float(row["start_lat"])
+            node_coords[fn] = (float(row["start_lon"]), float(row["start_lat"]))
+        if pd.notna(row.get("end_lon")) and pd.notna(row.get("end_lat")):
+            attrs["end_lon"] = float(row["end_lon"])
+            attrs["end_lat"] = float(row["end_lat"])
+            node_coords[tn] = (float(row["end_lon"]), float(row["end_lat"]))
+        G.add_edge(fn, tn, **attrs)
+
+    wccs         = sorted(nx.weakly_connected_components(G), key=len, reverse=True)
+    G_main       = G.subgraph(wccs[0]).copy()
+    n_main_nodes = G_main.number_of_nodes()
+    n_main_edges = G_main.number_of_edges()
+
+    lons = [c[0] for c in node_coords.values()]
+    lats = [c[1] for c in node_coords.values()]
+    BBOX = {"west": min(lons), "east": max(lons),
+            "south": min(lats), "north": max(lats)}
+
+    total_length_km = sum(d["length"] for _, _, d in G_main.edges(data=True)
+                          if "length" in d)
+
+    _ne, _nd = defaultdict(list), defaultdict(list)
+    for u, v, d in G_main.edges(data=True):
+        if d.get("mean_elev_m"):
+            _ne[u].append(d["mean_elev_m"]); _ne[v].append(d["mean_elev_m"])
+        if d.get("drainage_area"):
+            _nd[u].append(d["drainage_area"]); _nd[v].append(d["drainage_area"])
+    node_elev_avg = {n: np.mean(vs) for n, vs in _ne.items()}
+    node_da_avg   = {n: np.mean(vs) for n, vs in _nd.items()}
+
+    node_temp_baseline = {}
+    for node in G_main.nodes():
+        elev = node_elev_avg.get(node)
+        da   = node_da_avg.get(node)
+        if elev is not None and da is not None:
+            t = estimate_stream_temperature(elev, da, warming=0.0)
+            node_temp_baseline[node] = np.clip(t, TEMP_CLIP_MIN, TEMP_CLIP_MAX)
+
+    pct_cov = 100*len(node_temp_baseline)/max(n_main_nodes,1)
+    print(f"  Main component: {n_main_nodes:,} nodes | length: {total_length_km:,.0f} km")
+    print(f"  Nodes with temperature: {len(node_temp_baseline):,} ({pct_cov:.1f}%)")
+    if pct_cov < 85:
+        print("  ⚠ Coverage below 85%")
+
+    n_slope_barriers = 0
+    for u, v, d in G_main.edges(data=True):
+        slope = d.get("slope")
+        if slope is not None and slope > SLOPE_BARRIER_THRESHOLD:
+            d["passability"] = max(0.0, 1.0-slope/SLOPE_BARRIER_THRESHOLD)
+            n_slope_barriers += 1
+        else:
+            d["passability"] = 1.0
+    print(f"  ✓ Step 2 done ({time.time()-t_step:.1f}s)")
+
+    # =================================================================
+    # STEP 3: NID DAMS
+    # =================================================================
+    print("\n[3/9] Loading NID dams...")
+    t_step    = time.time()
+    dams_df   = None
+    n_snapped = 0
+    for dp in [os.path.join(INPUT_DIR, DAM_FILE),
+               os.path.join(INPUT_DIR, DAM_FILE_ALT),
+               os.path.join(os.path.dirname(INPUT_DIR), DAM_FILE),
+               os.path.join(os.path.dirname(INPUT_DIR), DAM_FILE_ALT)]:
+        if os.path.exists(dp):
+            dams_df = pd.read_csv(dp, encoding="utf-8-sig", low_memory=False)
+            dams_df.columns = [c.strip().lower() for c in dams_df.columns]
+            dams_df = dams_df.loc[:, ~dams_df.columns.duplicated()]
+            print(f"  Loaded: {dp} ({len(dams_df):,} rows)")
+            break
+
+    if dams_df is not None:
+        lat_col = resolve_column(dams_df,"latitude",["lat","dam_latitude"])
+        lon_col = resolve_column(dams_df,"longitude",["lon","long","dam_longitude"])
+        if lat_col and lon_col:
+            lat_s = dams_df[lat_col]; lon_s = dams_df[lon_col]
+            if isinstance(lat_s, pd.DataFrame): lat_s = lat_s.iloc[:,0]
+            if isinstance(lon_s, pd.DataFrame): lon_s = lon_s.iloc[:,0]
+            dams_df = dams_df.copy()
+            dams_df["_lat"] = pd.to_numeric(lat_s, errors="coerce")
+            dams_df["_lon"] = pd.to_numeric(lon_s, errors="coerce")
+            dams_df = dams_df.dropna(subset=["_lat","_lon"])
+            if len(dams_df) > 1000:
+                margin  = 0.5
+                dams_df = dams_df.loc[
+                    (dams_df["_lat"] >= BBOX["south"]-margin) &
+                    (dams_df["_lat"] <= BBOX["north"]+margin) &
+                    (dams_df["_lon"] >= BBOX["west"] -margin) &
+                    (dams_df["_lon"] <= BBOX["east"] +margin)].copy()
+                print(f"  Filtered: {len(dams_df):,} dams")
+
+            edge_midpoints, edge_keys = [], []
+            for u, v, d in G_main.edges(data=True):
+                sl,slo = d.get("start_lat"), d.get("start_lon")
+                el,elo = d.get("end_lat"),   d.get("end_lon")
+                if all(x is not None for x in [sl,slo,el,elo]):
+                    edge_midpoints.append(((slo+elo)/2,(sl+el)/2))
+                    edge_keys.append((u,v))
+
+            if edge_midpoints:
+                tree = cKDTree(np.array(edge_midpoints))
+                for _, dam in dams_df.iterrows():
+                    dlat, dlon = float(dam["_lat"]), float(dam["_lon"])
+                    ht       = resolve_dam_height(dam)
+                    dam_pass = compute_passability_from_height(ht)
+                    if pd.isna(dam_pass): continue
+                    dists, idxs = tree.query([dlon,dlat], k=DAM_SNAP_K_NEIGHBORS)
+                    if np.isscalar(dists): dists,idxs=[dists],[idxs]
+                    for _, idx in zip(dists, idxs):
+                        if idx >= len(edge_keys): continue
+                        u,v = edge_keys[idx]
+                        if haversine_km(dlon,dlat,*edge_midpoints[idx]) <= DAM_SNAP_RADIUS_KM:
+                            G_main[u][v]["passability"] = min(
+                                G_main[u][v].get("passability",1.0), dam_pass)
+                            n_snapped += 1
+                            break
+                print(f"  Snapped: {n_snapped}")
+                if n_snapped != EXPECTED_DAM_COUNT:
+                    print(f"  ⚠ Expected ~{EXPECTED_DAM_COUNT}, got {n_snapped}")
+    else:
+        print("  ⚠ No dam file found")
+
+    n_barriers = sum(1 for _,_,d in G_main.edges(data=True)
+                     if d.get("passability",1.0)<1.0)
+    print(f"  Total barrier edges: {n_barriers:,}")
+    print(f"  ✓ Step 3 done ({time.time()-t_step:.1f}s)")
+
+    # =================================================================
+    # STEP 4: CATCHMENT DELINEATION
+    # =================================================================
+    print("\n[4/9] Delineating sub-catchments...")
+    t_step = time.time()
+
+    node_da_max = {}
+    for node in G_main.nodes():
+        das = ([d["drainage_area"] for _,_,d in G_main.out_edges(node,data=True)
+                if "drainage_area" in d] +
+               [d["drainage_area"] for _,_,d in G_main.in_edges(node,data=True)
+                if "drainage_area" in d])
+        if das: node_da_max[node] = max(das)
+
+    outlets = sorted(
+        [n for n in G_main.nodes()
+         if G_main.in_degree(n)>=2 and node_da_max.get(n,0)>=CATCHMENT_MIN_DA_KM2],
+        key=lambda n: node_da_max.get(n,0), reverse=True)
+
+    node_catchment = {}
+    G_rev = G_main.reverse()
+    for oi, outlet in enumerate(outlets):
+        if oi%20==0 or oi==len(outlets)-1:
+            progress_bar(oi+1,len(outlets),prefix="Catchments ",t0=t_step)
+        visited={outlet}; queue=[outlet]
+        while queue:
+            cur=queue.pop(0)
+            for pred in G_rev.neighbors(cur):
+                if pred not in visited:
+                    visited.add(pred); queue.append(pred)
+        for n in visited: node_catchment[n]=outlet
+
+    catchment_nodes  = defaultdict(set)
+    for n,o in node_catchment.items(): catchment_nodes[o].add(n)
+    valid_catchments = {o:ns for o,ns in catchment_nodes.items()
+                        if len(ns)>=CATCHMENT_MIN_NODES}
+
+    catchment_hulls = {}
+    for outlet, nodes in valid_catchments.items():
+        pts = [node_coords[n] for n in nodes if n in node_coords]
+        if len(pts)>=4:
+            try:
+                arr=np.array(pts); hull=ConvexHull(arr)
+                catchment_hulls[outlet]=arr[hull.vertices]
+            except Exception: pass
+
+    print(f"\n  Sub-catchments: {len(valid_catchments):,}")
+    print(f"  ✓ Step 4 done ({time.time()-t_step:.1f}s)")
+
+    # =================================================================
+    # STEP 5: CLIMATE SCENARIOS
+    # =================================================================
+    print("\n[5/9] Running climate scenarios...")
+    t_step_all = time.time()
+
+    G_und = G_main.to_undirected()
+    rng   = np.random.RandomState(42)
+    main_nodes_arr = np.array(list(G_main.nodes()))
+    sample_nodes   = list(rng.choice(main_nodes_arr,
+                                     min(HCI_SAMPLE_SIZE,len(main_nodes_arr)),
+                                     replace=False))
+    scenario_results = {}
+
+    for si, warming in enumerate(WARMING_SCENARIOS):
+        t_scen = time.time()
+        label  = SCENARIO_LABELS[si]
+        print(f"\n  ── {label} ──")
+
+        node_temps = {n: np.clip(bt+warming,TEMP_CLIP_MIN,TEMP_CLIP_MAX)
+                      for n,bt in node_temp_baseline.items()}
+        coldwater = {n for n,t in node_temps.items() if t<=COLDWATER_THRESHOLD}
+        optimal   = {n for n,t in node_temps.items()
+                     if OPTIMAL_TEMP_MIN<=t<=OPTIMAL_TEMP_MAX}
+        warmwater = {n for n,t in node_temps.items() if t>COLDWATER_THRESHOLD}
+        pct_cw    = 100*len(coldwater)/max(len(node_temps),1)
+        pct_opt   = 100*len(optimal)/max(len(node_temps),1)
+        print(f"    CW: {len(coldwater):,} ({pct_cw:.1f}%)  Optimal: {len(optimal):,} ({pct_opt:.1f}%)")
+
+        habitat_quality = {}
+        n_hq_skipped    = 0
+        for node,temp in node_temps.items():
+            if node_da_avg.get(node) is None:
+                n_hq_skipped += 1; continue
+            habitat_quality[node] = 1.0 if temp<=COLDWATER_THRESHOLD else 0.0
+        if warming==0:
+            print(f"    HQ: {len(habitat_quality):,} nodes ({n_hq_skipped:,} skipped)")
+
+        hci_vals = []
+        n_sample = len(sample_nodes)
+        for idx,source in enumerate(sample_nodes):
+            if idx%500==0 or idx==n_sample-1:
+                progress_bar(idx+1,n_sample,prefix=f"HCI({label}) ",t0=t_scen)
+            if habitat_quality.get(source) is None: continue
+            accessible=0.0; total_h=0.0
+            visited={source:(0.0,1.0)}; queue=[(source,0.0,1.0)]
+            while queue:
+                cur,dist,cp=queue.pop(0)
+                h=habitat_quality.get(cur)
+                if h is not None:
+                    total_h+=h; accessible+=h*cp*np.exp(-dist/DISPERSAL_SCALE_LAMBDA)
+                for nb in G_und.neighbors(cur):
+                    if nb in visited: continue
+                    ed=(G_main[cur][nb] if G_main.has_edge(cur,nb)
+                        else G_main[nb][cur] if G_main.has_edge(nb,cur) else None)
+                    if ed is None: continue
+                    elen=ed.get("length")
+                    if elen is None: continue
+                    epass=ed.get("passability",1.0)
+                    # FIX 1: thermal passability penalty removed.
+                    # The previous line `epass *= max(0.1, 1.0-(nb_temp-CW)/10.0)`
+                    # was undisclosed, uncited, and inconsistent with Eq. 2.
+                    # Thermal effects on habitat are captured separately via
+                    # habitat_quality (q_v = 0 for warmwater nodes), not by
+                    # modifying structural edge passability.
+                    nd=dist+elen; np_=cp*epass
+                    if nd<=MAX_FISH_MOVEMENT_KM and np_>0.01:
+                        visited[nb]=(nd,np_); queue.append((nb,nd,np_))
+            if total_h>0: hci_vals.append(accessible/total_h)
+
+        mean_hci  = np.mean(hci_vals) if hci_vals else 0.0
+        mean_temp = np.mean(list(node_temps.values()))
+        print(f"\n    HCI={mean_hci:.4f}  T̄={mean_temp:.1f}°C  sample={len(hci_vals):,}/{n_sample:,}")
+
+        scenario_results[warming] = {
+            "node_temps":    node_temps, "coldwater":    coldwater,
+            "optimal":       optimal,    "warmwater":    warmwater,
+            "n_coldwater":   len(coldwater),
+            "pct_coldwater": pct_cw,     "pct_optimal":  pct_opt,
+            "mean_temp":     mean_temp,  "mean_hci":     mean_hci,
+            "habitat_quality": habitat_quality,
+        }
+
+    print(f"\n  ✓ Step 5 done ({time.time()-t_step_all:.1f}s)")
+
+    # =================================================================
+    # STEP 6: ELEVATION REFUGIA
+    # =================================================================
+    print("\n[6/9] Analysing elevation refugia...")
+    t_step = time.time()
+
+    elevation_refugia = {}
+    for warming in WARMING_SCENARIOS:
+        cw = scenario_results[warming]["coldwater"]
+        refugia = {}
+        for i in range(len(ELEV_BINS)-1):
+            lo,hi = ELEV_BINS[i],ELEV_BINS[i+1]
+            bn = [n for n in G_main.nodes()
+                  if lo<=node_elev_avg.get(n,np.nan)<hi]
+            refugia[ELEV_LABELS[i]] = 100*sum(1 for n in bn if n in cw)/max(len(bn),1)
+        hi_nodes = [n for n in G_main.nodes() if node_elev_avg.get(n,0)>=4000]
+        refugia["4000+"] = 100*sum(1 for n in hi_nodes if n in cw)/max(len(hi_nodes),1)
+        elevation_refugia[warming] = refugia
+
+    print(f"  ✓ Step 6 done ({time.time()-t_step:.1f}s)")
+
+    # =================================================================
+    # STEP 7: HABITAT LOSS + CATCHMENT VULNERABILITY
+    # =================================================================
+    print("\n[7/9] Computing habitat loss & catchment vulnerability...")
+    t_step = time.time()
+
+    baseline_cw = scenario_results[0]["n_coldwater"]
+    habitat_loss = {}
+    for w in WARMING_SCENARIOS:
+        cur  = scenario_results[w]["n_coldwater"]
+        loss = baseline_cw-cur
+        pl   = 100*loss/max(baseline_cw,1)
+        habitat_loss[w] = {"nodes_lost":loss,"pct_loss":pl,
+                           "remaining":cur,"pct_remaining":100-pl}
+
+    catchment_climate = []
+    for outlet, nodes in valid_catchments.items():
+        row = {"outlet":outlet,"n_nodes":len(nodes),
+               "drainage_area":node_da_max.get(outlet,np.nan)}
+        for w in WARMING_SCENARIOS:
+            cw     = scenario_results[w]["coldwater"]
+            nt     = [n for n in nodes if n in scenario_results[w]["node_temps"]]
+            cw_in  = sum(1 for n in nt if n in cw)
+            row[f"cw_pct_{w}"] = 100*cw_in/max(len(nt),1)
+            row[f"n_cw_{w}"]   = cw_in
+        row["cw_loss_3"] = row["cw_pct_0"]-row["cw_pct_3"]
+        elevs = [node_elev_avg[n] for n in nodes if n in node_elev_avg]
+        row["mean_elev"] = np.mean(elevs) if elevs else np.nan
+        catchment_climate.append(row)
+
+    catchment_clim_df = (pd.DataFrame(catchment_climate)
+                         .sort_values("cw_loss_3",ascending=False)
+                         .reset_index(drop=True))
+
+    cross_edges_list = [(u,v,d) for u,v,d in G_main.edges(data=True)
+                        if u in node_catchment and v in node_catchment
+                        and node_catchment[u]!=node_catchment[v]]
+    n_cross = len(cross_edges_list)
+
+    cross_thermal_barriers = {}
+    # FIX 5: count edges where EXACTLY ONE endpoint crosses the coldwater
+    # threshold — these are the ecologically relevant thermal barriers for
+    # coldwater fish. The previous definition (both endpoints warmwater)
+    # undercounted by missing threshold-crossing edges entirely.
+    # FIX 6: removed dead variable cross_structural_barriers (was computed
+    # but never used in any figure or summary output).
+    for w in WARMING_SCENARIOS:
+        cw  = scenario_results[w]["coldwater"]
+        n_t = sum(1 for u, v, _ in cross_edges_list
+                  if (u in cw) != (v in cw))   # exactly one endpoint is coldwater
+        cross_thermal_barriers[w] = n_t
+
+    # FIX 4: catchment isolation — count thermal and structural barriers
+    # SEPARATELY to avoid double-counting edges that satisfy both conditions.
+    # Union (thermal OR structural) is computed without duplication.
+    # cw_3 is intentionally the +3°C scenario (Panel E shows +3°C vulnerability).
+    # This is now explicitly documented rather than silently hardcoded.
+    cw_3 = scenario_results[3]["coldwater"]
+    catchment_isolation = {}
+    for outlet, nodes in valid_catchments.items():
+        ns = set(nodes)
+        cx = [(u,v,d) for u,v,d in G_main.edges(data=True)
+              if (u in ns)!=(v in ns) and
+              u in node_catchment and v in node_catchment and
+              node_catchment[u]!=node_catchment[v]]
+        n_cx = len(cx)
+        # Thermal barrier: exactly one endpoint crosses coldwater threshold at +3°C
+        n_thermal    = sum(1 for u,v,d in cx if (u in cw_3) != (v in cw_3))
+        # Structural barrier: dam or slope reduces passability
+        n_structural = sum(1 for u,v,d in cx if d.get("passability",1.0) < 1.0)
+        # Union: avoid double-counting edges that are both thermal AND structural
+        n_bl = sum(1 for u,v,d in cx
+                   if ((u in cw_3) != (v in cw_3))
+                   or d.get("passability",1.0) < 1.0)
+        catchment_isolation[outlet] = {
+            "n_cross_edges":   n_cx,
+            "n_thermal_3c":    n_thermal,
+            "n_structural":    n_structural,
+            "n_blocked_3c":    n_bl,
+            "pct_blocked":     100 * n_bl / max(n_cx, 1),
+        }
+    for k in ["n_cross_edges","n_thermal_3c","n_structural","n_blocked_3c","pct_blocked"]:
+        catchment_clim_df[k] = catchment_clim_df["outlet"].map(
+            lambda o,_k=k: catchment_isolation.get(o,{}).get(_k,0))
+
+    try:
+        catchment_clim_df.to_csv(
+            os.path.join(OUTPUT_DIR,"Figure6_catchment_climate.csv"),index=False)
+    except Exception as e:
+        print(f"  ⚠ CSV save failed: {e}")
+    print(f"  ✓ Step 7 done ({time.time()-t_step:.1f}s)")
+
+    # =================================================================
+    # STEP 8: FIGURE 6 PANELS
+    # =================================================================
+    print("\n[8/9] Creating Figure 6 panels...")
+    t_step = time.time()
+
+    plt.rcParams.update({
+        "font.family":       "sans-serif",
+        "font.size":         18,          # v3: was 15
+        "axes.linewidth":    0.6,
+        "axes.spines.top":   False,
+        "axes.spines.right": False,
+    })
+
+    C_COLD = "#2166ac"
+    C_WARM = "#fdae61"
+    C_LOSS = "#d73027"
+    C_OPT  = "#1a9850"
+    C_TEMP = "#d73027"
+
+    buf = 0.05
+    coord_cols = ["start_lon","start_lat","end_lon","end_lat"]
+    has_all    = edges_df[coord_cols].notna().all(axis=1)
+    plot_df    = edges_df.loc[has_all]
+    fn_arr     = plot_df["fromnode"].values.astype(int)
+    tn_arr     = plot_df["tonode"].values.astype(int)
+    segments   = np.column_stack([
+        plot_df["start_lon"].values, plot_df["start_lat"].values,
+        plot_df["end_lon"].values,   plot_df["end_lat"].values,
+    ]).reshape(-1, 2, 2)
+
+    catch_cw_pct = {}
+    if len(catchment_clim_df) > 0:
+        for w in WARMING_SCENARIOS:
+            catch_cw_pct[w] = dict(zip(catchment_clim_df["outlet"],
+                                       catchment_clim_df[f"cw_pct_{w}"]))
+
+    cmap_vuln = plt.cm.RdYlBu
+    norm_vuln = Normalize(vmin=0, vmax=100)
+
+    def add_hulls(ax, warming, lw=0.6):
+        cw_lookup = catch_cw_pct.get(warming, {})
+        for outlet, hull_pts in catchment_hulls.items():
+            cw_pct = cw_lookup.get(outlet)
+            if cw_pct is not None:
+                ax.add_patch(MplPolygon(hull_pts, closed=True, fill=True,
+                    facecolor=cmap_vuln(norm_vuln(cw_pct)),
+                    edgecolor="0.4", linewidth=lw, alpha=0.35, zorder=1))
+            else:
+                ax.add_patch(MplPolygon(hull_pts, closed=True, fill=False,
+                    edgecolor="0.5", linewidth=lw, alpha=0.3,
+                    linestyle="--", zorder=1))
+
+    def save_panel(fig, name):
+        for ext in ["png", "pdf"]:
+            path = os.path.join(OUTPUT_DIR, f"{name}.{ext}")
+            kw = dict(bbox_inches="tight", facecolor="white")
+            if ext == "png": kw["dpi"] = DPI
+            try:
+                fig.savefig(path, **kw)
+                print(f"  OK  {name}.{ext}")
+            except Exception as e:
+                print(f"  FAIL {name}.{ext}: {e}")
+
+    # ── PANEL A: 2x2 scenario maps (16x12) ───────────────────────────
+    print("\n  -- Panel A (4 maps) --")
+    fig_a, axes_a = plt.subplots(2, 2, figsize=(16, 12))
+    fig_a.subplots_adjust(hspace=0.18, wspace=0.06,
+                          top=0.93, bottom=0.10, left=0.04, right=0.88)
+
+    for si, warming in enumerate(WARMING_SCENARIOS):
+        r, c = divmod(si, 2)
+        ax   = axes_a[r, c]
+        cw   = scenario_results[warming]["coldwater"]
+        isc  = np.array([(fn_arr[i] in cw and tn_arr[i] in cw)
+                         for i in range(len(fn_arr))])
+        add_hulls(ax, warming, lw=0.5)
+        if (~isc).any():
+            ax.add_collection(LineCollection(segments[~isc], colors=C_LOSS,
+                                             linewidths=0.8, alpha=0.85, zorder=3))
+        if isc.any():
+            ax.add_collection(LineCollection(segments[isc], colors=C_COLD,
+                                             linewidths=0.3, alpha=0.25, zorder=2))
+        ax.set_xlim(BBOX["west"]-buf, BBOX["east"]+buf)
+        ax.set_ylim(BBOX["south"]-buf, BBOX["north"]+buf)
+        ax.set_xticks([]); ax.set_yticks([])
+        for spine in ax.spines.values():
+            spine.set_visible(True); spine.set_linewidth(0.3); spine.set_color("0.7")
+        pct_map = scenario_results[warming]["pct_coldwater"]
+        ax.set_title(
+            f"(A{si+1}) {SCENARIO_LABELS[si]} -- {pct_map:.0f}% coldwater",
+            fontsize=FS_MAP_TITLE, loc="left", pad=5, fontweight="bold",
+            color=SCENARIO_COLORS[si] if si > 0 else "black")
+
+    sm = plt.cm.ScalarMappable(cmap=cmap_vuln, norm=norm_vuln)
+    sm.set_array([])
+    cb = fig_a.colorbar(sm, ax=axes_a, orientation="vertical",
+                        fraction=0.025, pad=0.02, shrink=0.7)
+    cb.set_label("Catchment Coldwater Habitat (%)", fontsize=FS_CB_LABEL, labelpad=6)
+    cb.ax.tick_params(labelsize=FS_CB_TICK)
+
+    # Legend placed outside/below the map grid (not inside any axes)
+    fig_a.legend(handles=[
+        Line2D([0],[0], color=C_COLD, lw=2, alpha=0.5, label="Coldwater stream"),
+        Line2D([0],[0], color=C_LOSS, lw=2.5,           label="Warmwater stream"),
+    ], loc="lower center", bbox_to_anchor=(0.44, 0.01),
+       ncol=2, fontsize=FS_LEGEND, framealpha=0.9, edgecolor="0.7")
+
+    if SHOW_FIGURE: plt.show()
+    save_panel(fig_a, "Figure6A_scenario_maps")
+    plt.close(fig_a)
+
+    # ── PANEL B: Coldwater Habitat Loss (8x6) ────────────────────────
+    print("\n  -- Panel B --")
+    fig_b, ax_bar = plt.subplots(figsize=(8, 6))
+    x         = np.arange(len(WARMING_SCENARIOS))
+    width     = 0.52
+    remaining = [habitat_loss[w]["pct_remaining"] for w in WARMING_SCENARIOS]
+    lost      = [habitat_loss[w]["pct_loss"]      for w in WARMING_SCENARIOS]
+
+    ax_bar.bar(x, remaining, width, label="Remaining coldwater",
+               color=C_COLD, edgecolor="white", lw=0.8)
+    ax_bar.bar(x, lost, width, bottom=remaining, label="Lost coldwater",
+               color=C_LOSS, edgecolor="white", lw=0.8)
+    for i, (rem, lo) in enumerate(zip(remaining, lost)):
+        ax_bar.text(i, rem/2, f"{rem:.1f}%", ha="center", va="center",
+                    fontsize=FS_INLINE, fontweight="bold", color="#FFE082")
+        if lo > 2:
+            ax_bar.text(i, 102, f"-{lo:.1f}%", ha="center", va="bottom",
+                        fontsize=FS_LOSS_LABEL, fontweight="bold", color=C_LOSS)
+    ax_bar.set_xticks(x)
+    ax_bar.set_xticklabels(SCENARIO_LABELS, fontsize=FS_XTICKLABEL)
+    ax_bar.set_ylabel("Coldwater Habitat (% of baseline)", fontsize=FS_LABEL)
+    ax_bar.set_title("(B)  Coldwater Habitat Loss",
+                     fontsize=FS_PANEL_TITLE, loc="left", pad=8)
+    ax_bar.set_xlim(-0.7, len(WARMING_SCENARIOS) - 0.3)   # padding so "100.0%" text isn't clipped
+    ax_bar.set_ylim(0, 112)                                # room for loss labels above bars
+    ax_bar.legend(loc="lower left", fontsize=FS_LEGEND, framealpha=0.9, edgecolor="0.7")
+    ax_bar.tick_params(labelsize=FS_TICK)
+    fig_b.tight_layout()
+    if SHOW_FIGURE: plt.show()
+    save_panel(fig_b, "Figure6B_habitat_loss")
+    plt.close(fig_b)
+
+    # ── PANEL C: Thermal Habitat Shift (8x6) ─────────────────────────
+    print("\n  -- Panel C --")
+    fig_c, ax_c = plt.subplots(figsize=(8, 6))
+    cw_pct_line  = [scenario_results[w]["pct_coldwater"] for w in WARMING_SCENARIOS]
+    opt_pct_line = [scenario_results[w]["pct_optimal"]   for w in WARMING_SCENARIOS]
+    temp_line    = [scenario_results[w]["mean_temp"]      for w in WARMING_SCENARIOS]
+
+    l1, = ax_c.plot(WARMING_SCENARIOS, cw_pct_line,  "o-", color=C_COLD, lw=2.5, ms=9, zorder=5)
+    l2, = ax_c.plot(WARMING_SCENARIOS, opt_pct_line, "D-", color=C_OPT,  lw=2.5, ms=7, zorder=5)
+    for idx in [0, 3]:
+        w = WARMING_SCENARIOS[idx]
+        ax_c.annotate(f"{cw_pct_line[idx]:.1f}%",  (w, cw_pct_line[idx]),
+                      textcoords="offset points", xytext=(10, 7),
+                      fontsize=FS_ANNOT, fontweight="bold", color=C_COLD)
+        ax_c.annotate(f"{opt_pct_line[idx]:.1f}%", (w, opt_pct_line[idx]),
+                      textcoords="offset points", xytext=(10, -12),
+                      fontsize=FS_ANNOT, fontweight="bold", color=C_OPT)
+
+    ax_c.set_xlabel("Warming Scenario",          fontsize=FS_LABEL)
+    ax_c.set_ylabel("Percentage of Network (%)", fontsize=FS_LABEL)
+    ax_c.set_xticks(WARMING_SCENARIOS)
+    ax_c.set_xticklabels(SCENARIO_LABELS, fontsize=FS_XTICKLABEL)
+    ax_c.set_ylim(0, 105)
+    ax_c.tick_params(labelsize=FS_TICK)
+    ax_c.grid(axis="y", color="0.9", lw=0.4, zorder=0)
+
+    ax_t = ax_c.twinx()
+    ax_t.spines["right"].set_visible(True)
+    l3, = ax_t.plot(WARMING_SCENARIOS, temp_line, "s--", color=C_TEMP, lw=1.2, ms=5, alpha=0.6, zorder=3)
+    ax_t.set_ylabel("Mean Temperature (C)", fontsize=FS_LABEL-1, color=C_TEMP)
+    ax_t.tick_params(axis="y", labelcolor=C_TEMP, labelsize=FS_TICK)
+
+    ax_c.legend([l1, l2, l3],
+                [f"Coldwater (<=20 C)", f"Optimal (10-16 C)", "Mean Temperature"],
+                loc="lower right", fontsize=FS_LEGEND, framealpha=0.95, edgecolor="0.7")
+    ax_c.set_title("(C)  Thermal Habitat Shift", fontsize=FS_PANEL_TITLE, loc="left", pad=8)
+    fig_c.tight_layout()
+    if SHOW_FIGURE: plt.show()
+    save_panel(fig_c, "Figure6C_thermal_shift")
+    plt.close(fig_c)
+
+    # ── PANEL D: Elevation Refugia (9x6) ─────────────────────────────
+    print("\n  -- Panel D --")
+    fig_d, ax_d = plt.subplots(figsize=(9, 6))
+    xe           = np.arange(len(ELEV_LABELS))
+    bw           = 0.25
+    warming_show = [1, 2, 3]
+    colors_d     = [C_WARM, "#e6550d", C_LOSS]
+    labels_d     = [SCENARIO_LABELS[1], SCENARIO_LABELS[2], SCENARIO_LABELS[3]]
+
+    for si, warming in enumerate(warming_show):
+        baseline_vals = [elevation_refugia[0].get(lb, 0) for lb in ELEV_LABELS]
+        scenario_vals = [elevation_refugia[warming].get(lb, 0) for lb in ELEV_LABELS]
+        loss_pp       = [s - b for s, b in zip(scenario_vals, baseline_vals)]
+        offset        = (si - 1) * bw
+        ax_d.bar(xe + offset, loss_pp, bw, label=labels_d[si],
+                 color=colors_d[si], edgecolor="0.3", lw=0.4)
+        for j, v in enumerate(loss_pp):
+            if v < -5:
+                ax_d.text(xe[j]+offset, v-1.5, f"{v:.0f}",
+                          ha="center", fontsize=FS_BAR_VAL, fontweight="bold", color="0.2")
+
+    ax_d.set_xticks(xe)
+    ax_d.set_xticklabels(ELEV_LABELS, fontsize=FS_XTICK_D, rotation=30, ha="right")
+    ax_d.set_xlabel("Elevation Band (m)",            fontsize=FS_LABEL)
+    ax_d.set_ylabel("Coldwater Habitat Change (pp)", fontsize=FS_LABEL)
+    ax_d.set_title("(D)  Elevation Refugia", fontsize=FS_PANEL_TITLE, loc="left", pad=8)
+    ax_d.axhline(y=0, color="0.3", ls="-", lw=0.8)
+    ax_d.legend(fontsize=FS_LEGEND, loc="lower right", framealpha=0.95, edgecolor="0.7")
+    ax_d.tick_params(labelsize=FS_TICK)
+    ax_d.grid(axis="y", color="0.9", lw=0.4, zorder=0)
+
+    min_loss = min(elevation_refugia[3].get(lb, 0) - elevation_refugia[0].get(lb, 0)
+                   for lb in ELEV_LABELS)
+    zero_loss_bands = [lb for lb in ELEV_LABELS
+                       if elevation_refugia[3].get(lb, 0)
+                       - elevation_refugia[0].get(lb, 0) == 0]
+    if zero_loss_bands:
+        ax_d.text(0.97, 0.95, ">=3500 m: zero loss\nat +3 C (thermal refugia)",
+                  transform=ax_d.transAxes, fontsize=FS_ANNOT_BOX, ha="right", va="top",
+                  bbox=dict(boxstyle="round", fc="#e6f5e6", alpha=0.9, ec=C_OPT, lw=0.6))
+    if min_loss < -10:
+        ax_d.text(0.2, 0.05, f"Low elevations:\nup to {abs(min_loss):.0f}pp loss",
+                  transform=ax_d.transAxes, fontsize=FS_ANNOT_BOX, ha="left", va="bottom",
+                  bbox=dict(boxstyle="round", fc="#fde0dd", alpha=0.9, ec=C_LOSS, lw=0.6))
+    fig_d.tight_layout()
+    if SHOW_FIGURE: plt.show()
+    save_panel(fig_d, "Figure6D_elevation_refugia")
+    plt.close(fig_d)
+
+    # ── PANEL E: Catchment Vulnerability (9x7) ───────────────────────
+    print("\n  -- Panel E --")
+    fig_e, ax_e = plt.subplots(figsize=(9, 7))
+    if len(catchment_clim_df) > 0:
+        top_vuln = catchment_clim_df.nlargest(15, "cw_loss_3").reset_index(drop=True)
+        n_show   = len(top_vuln)
+        y_pos    = np.arange(n_show)
+        cw0   = top_vuln["cw_pct_0"].values
+        cw3   = top_vuln["cw_pct_3"].values
+        elevs = top_vuln["mean_elev"].values
+
+        for i in range(n_show):
+            ax_e.plot([cw3[i], cw0[i]], [y_pos[i], y_pos[i]], color="0.75", lw=1.5, zorder=2)
+        ax_e.scatter(cw0, y_pos, c=C_COLD, s=60, zorder=5,
+                     edgecolors="0.3", linewidths=0.4, label="Current")
+        ax_e.scatter(cw3, y_pos, c=C_LOSS, s=60, zorder=5,
+                     edgecolors="0.3", linewidths=0.4, label="+3 C")
+        for i in range(n_show):
+            loss     = cw0[i] - cw3[i]
+            elev_str = f"{elevs[i]:.0f}m" if pd.notna(elevs[i]) else ""
+            ax_e.text(max(cw3[i]-3, -25), y_pos[i], f"-{loss:.0f}pp",
+                      ha="right", va="center", fontsize=FS_E_INLINE, fontweight="bold", color=C_LOSS)
+            ax_e.text(min(cw0[i]+2, 112), y_pos[i], elev_str,
+                      ha="left", va="center", fontsize=FS_E_INLINE, color="0.5")
+        ax_e.set_yticks(y_pos)
+        ax_e.set_yticklabels([f"C{i+1}" for i in range(n_show)], fontsize=FS_E_YTICK)
+        ax_e.invert_yaxis()
+        ax_e.set_xlabel("Coldwater Habitat (%)", fontsize=FS_LABEL)
+        ax_e.set_xlim(-28, 118)   # extra left margin so -Xpp labels clear C-labels
+        ax_e.axvline(x=50, color="0.7", ls="--", lw=0.4, alpha=0.5)
+        # Legend centred below x-axis, outside the plot area
+        ax_e.legend(loc="upper center", bbox_to_anchor=(0.5, -0.14),
+                    ncol=2, fontsize=FS_LEGEND, framealpha=0.9, edgecolor="0.7")
+        ax_e.tick_params(labelsize=FS_TICK)
+
+    ax_e.set_title("(E)  Catchment Vulnerability", fontsize=FS_PANEL_TITLE, loc="left", pad=8)
+    fig_e.tight_layout(rect=[0, 0.13, 1, 1])
+    if SHOW_FIGURE: plt.show()
+    save_panel(fig_e, "Figure6E_catchment_vulnerability")
+    plt.close(fig_e)
+
+    print(f"\n  All panels saved to: {OUTPUT_DIR}")
+    print(f"  Step 8 done ({time.time()-t_step:.1f}s)")
+
+    # =================================================================
+    # STEP 9: MANUSCRIPT SUMMARY
+    # =================================================================
+    print("\n[9/9] Manuscript summary...")
+    opt_decline = scenario_results[0]["pct_optimal"]-scenario_results[3]["pct_optimal"]
+    print("\n"+"="*70)
+    print("CLIMATE CHANGE SCENARIO SUMMARY (Figure 6 v3)")
+    print("="*70)
+    print(f"  {'Scenario':<12} {'Coldwater':>10} {'% Network':>10} "
+          f"{'Optimal':>10} {'Loss':>10}")
+    print(f"  {'-'*55}")
+    for w in WARMING_SCENARIOS:
+        r  = scenario_results[w]
+        hl = habitat_loss[w]
+        lbl = SCENARIO_LABELS[WARMING_SCENARIOS.index(w)]
+        print(f"  {lbl:<12} {r['n_coldwater']:>10,} {r['pct_coldwater']:>9.1f}% "
+              f"{r['pct_optimal']:>9.1f}% {hl['pct_loss']:>+9.1f}%")
+    print(f"\n  Total loss at +3 °C: {habitat_loss[3]['pct_loss']:.1f}% "
+          f"({habitat_loss[3]['nodes_lost']:,} nodes)")
+    print(f"  Optimal: {scenario_results[0]['pct_optimal']:.1f}% → "
+          f"{scenario_results[3]['pct_optimal']:.1f}% (−{opt_decline:.1f}pp)")
+    print("="*70)
+    print("Done!")
+
+
+if __name__ == "__main__":
+    main()

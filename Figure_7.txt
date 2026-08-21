@@ -1,0 +1,584 @@
+#!/usr/bin/env python3
+"""
+
+import os
+import warnings
+from datetime import datetime, timezone, timedelta
+
+import numpy as np
+import pandas as pd
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+from matplotlib.collections import LineCollection
+from matplotlib.colors import Normalize
+from matplotlib.lines import Line2D
+from mpl_toolkits.axes_grid1 import make_axes_locatable
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
+
+warnings.filterwarnings("ignore")
+
+# =============================================================================
+# CONFIGURATION
+# =============================================================================
+KST = timezone(timedelta(hours=9))
+
+INPUT_DIR     = "/gpfs/home/s258630/R/Node and edge/input"
+OUTPUT_DIR    = "/gpfs/home/s258630/R/Node and edge/output/figures"
+FLOWLINE_FILE = "full_hu4_1401_with_coords.csv"
+DPI           = 300
+SHOW_FIGURE   = True
+
+# ── Ecological parameters (must match manuscript Methods) ──────────────
+COLDWATER_THRESHOLD = 20.0
+OPTIMAL_TEMP_MIN    = 10.0
+OPTIMAL_TEMP_MAX    = 16.0
+TEMP_LAPSE_RATE     = 6.5e-3
+BASE_TEMP_AT_1500M  = 18.0
+TEMP_CLIP_MIN       = 2.0
+TEMP_CLIP_MAX       = 30.0
+
+EXPECTED_PATCH_COUNT = 1253
+TOP_N_PATCHES        = 15
+TOP_N_LABELS         = 5
+
+MIN_COORD_COVERAGE   = 0.90
+MIN_ELEV_COVERAGE    = 0.80
+
+# ── Global font sizes (mirrors Figure 1) ──────────────────────────────
+FS_TITLE    = 24   # panel label "(A)" / "(B)"
+FS_AXIS     = 20   # axis labels
+FS_TICK     = 17   # tick labels
+FS_LEGEND   = 16   # legend text
+FS_ANNOT    = 15   # in-panel annotation boxes / stats
+FS_CBAR     = 18   # colorbar label
+FS_BAR_LBL  = 13   # bar-chart end labels (node count + elevation)
+FS_PATCH_LBL= 13   # patch rank labels on map
+
+
+# =============================================================================
+# HELPER FUNCTIONS
+# =============================================================================
+def resolve_column(df, canonical, aliases=None):
+    cols_lower = {c.strip().strip("\ufeff").lower(): c for c in df.columns}
+    if canonical.lower() in cols_lower:
+        return cols_lower[canonical.lower()]
+    for alias in (aliases or []):
+        if alias.lower() in cols_lower:
+            return cols_lower[alias.lower()]
+    return None
+
+
+def resolve_columns(df, mapping):
+    return {k: resolve_column(df, k, v) for k, v in mapping.items()}
+
+
+def rename_resolved(df, resolved):
+    rename_map = {actual: canonical
+                  for canonical, actual in resolved.items()
+                  if actual is not None and actual != canonical}
+    return df.rename(columns=rename_map)
+
+
+def estimate_stream_temperature(elevation_m, drainage_area_km2):
+    return (
+        BASE_TEMP_AT_1500M
+        - TEMP_LAPSE_RATE * (elevation_m - 1500.0)
+        + 1.5 * np.log10(drainage_area_km2 + 1.0)
+    )
+
+
+def save_figure(fig, base_name):
+    png_path = os.path.join(OUTPUT_DIR, base_name + ".png")
+    pdf_path = os.path.join(OUTPUT_DIR, base_name + ".pdf")
+    try:
+        fig.savefig(png_path, dpi=DPI, bbox_inches="tight", facecolor="white")
+        fig.savefig(pdf_path,           bbox_inches="tight", facecolor="white")
+        print(f"  ✅ Saved  PNG: {png_path}")
+        print(f"           PDF: {pdf_path}")
+    except Exception as exc:
+        print(f"  ⚠ Could not save {base_name}: {exc}")
+
+
+# =============================================================================
+# MAIN
+# =============================================================================
+def main():
+    FLOWLINE_PATH = os.path.join(INPUT_DIR, FLOWLINE_FILE)
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+    print("=" * 70)
+    print("FIGURE 2 (SEPARATE PANELS): Thermal Refugia Patch Distribution")
+    print("Upper Colorado River Basin (HUC4 1401)")
+    print("=" * 70)
+    print(f"Time: {datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S KST')}")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 1: LOAD & VALIDATE FLOWLINE DATA
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[1/4] Loading stream network data...")
+
+    if not os.path.isfile(FLOWLINE_PATH):
+        raise FileNotFoundError(f"Flowline file not found: {FLOWLINE_PATH}")
+
+    edges_df = pd.read_csv(FLOWLINE_PATH, encoding="utf-8-sig")
+
+    col_map = {
+        "fromnode":   ["FromNode", "FROMNODE", "from_node", "FROM_NODE"],
+        "tonode":     ["ToNode",   "TONODE",   "to_node",   "TO_NODE"],
+        "start_lon":  ["Start_Lon", "START_LON", "startlon", "from_lon"],
+        "start_lat":  ["Start_Lat", "START_LAT", "startlat", "from_lat"],
+        "end_lon":    ["End_Lon",   "END_LON",   "endlon",   "to_lon"],
+        "end_lat":    ["End_Lat",   "END_LAT",   "endlat",   "to_lat"],
+        "lengthkm":   ["LengthKM", "LENGTHKM", "length_km", "LengthKm"],
+        "totdasqkm":  ["TotDASqKm", "TOTDASQKM", "tot_da_sq_km"],
+        "maxelevsmo": ["MaxElevSmo", "MAXELEVSMO", "max_elev_smo",
+                       "MaxElevSmooth", "MAXELEVRAW"],
+        "minelevsmo": ["MinElevSmo", "MINELEVSMO", "min_elev_smo",
+                       "MinElevSmooth", "MINELEVRAW"],
+    }
+
+    resolved = resolve_columns(edges_df, col_map)
+    edges_df = rename_resolved(edges_df, resolved)
+
+    print("\n  Column resolution:")
+    missing_critical = []
+    for canonical, actual in resolved.items():
+        status = f"→ '{actual}'" if actual else "✗ NOT FOUND"
+        print(f"    {canonical:<15s} {status}")
+        if actual is None and canonical in ("fromnode", "tonode"):
+            missing_critical.append(canonical)
+
+    if missing_critical:
+        raise KeyError(
+            f"Cannot find required column(s): {missing_critical}\n"
+            f"Available: {sorted(edges_df.columns.tolist())}"
+        )
+
+    edges_df = edges_df.dropna(subset=["fromnode", "tonode"])
+    edges_df["fromnode"] = edges_df["fromnode"].astype(int)
+    edges_df["tonode"]   = edges_df["tonode"].astype(int)
+
+    n_total    = len(edges_df)
+    coord_cols = ["start_lon", "start_lat", "end_lon", "end_lat"]
+
+    missing_coords = [c for c in coord_cols if c not in edges_df.columns]
+    if missing_coords:
+        raise KeyError(f"Missing coordinate columns: {missing_coords}")
+
+    if "totdasqkm" in edges_df.columns:
+        edges_df.loc[edges_df["totdasqkm"] < 0, "totdasqkm"] = np.nan
+    for elev_col in ("maxelevsmo", "minelevsmo"):
+        if elev_col in edges_df.columns:
+            edges_df[elev_col] = edges_df[elev_col] / 100.0
+            edges_df.loc[edges_df[elev_col] < 0, elev_col] = np.nan
+
+    print(f"\n  Loaded {n_total:,} flowlines")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 2: ESTIMATE STREAM TEMPERATURES
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[2/4] Estimating stream temperatures...")
+
+    edges_df["mean_elev_m"] = np.nan
+    if "maxelevsmo" in edges_df.columns and "minelevsmo" in edges_df.columns:
+        edges_df["mean_elev_m"] = (
+            edges_df["maxelevsmo"] + edges_df["minelevsmo"]
+        ) / 2.0
+    if "totdasqkm" not in edges_df.columns:
+        edges_df["totdasqkm"] = np.nan
+
+    temp_mask    = edges_df["mean_elev_m"].notna() & edges_df["totdasqkm"].notna()
+    n_computable = temp_mask.sum()
+    n_missing    = n_total - n_computable
+
+    edges_df["temperature"] = np.nan
+    edges_df.loc[temp_mask, "temperature"] = estimate_stream_temperature(
+        edges_df.loc[temp_mask, "mean_elev_m"].values,
+        edges_df.loc[temp_mask, "totdasqkm"].values,
+    )
+
+    raw_temps    = edges_df.loc[temp_mask, "temperature"]
+    n_clipped_lo = (raw_temps < TEMP_CLIP_MIN).sum()
+    n_clipped_hi = (raw_temps > TEMP_CLIP_MAX).sum()
+    edges_df["temperature"] = edges_df["temperature"].clip(TEMP_CLIP_MIN, TEMP_CLIP_MAX)
+
+    valid_temps       = edges_df["temperature"].dropna()
+    n_valid           = len(valid_temps)
+    n_coldwater_edges = (valid_temps <= COLDWATER_THRESHOLD).sum()
+
+    print(f"  Computed for {n_computable:,} / {n_total:,} edges")
+    if n_missing > 0:
+        print(f"  ⚠ {n_missing:,} edges excluded (missing elevation/drainage area)")
+    if n_clipped_lo or n_clipped_hi:
+        print(f"  ⚠ Clipped {n_clipped_lo} below {TEMP_CLIP_MIN}°C, "
+              f"{n_clipped_hi} above {TEMP_CLIP_MAX}°C")
+    print(f"  Valid: {n_valid:,}  |  Coldwater: {n_coldwater_edges:,} "
+          f"({100*n_coldwater_edges/n_valid:.1f}%)")
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 3: BUILD NODE TEMPERATURES & FIND CONNECTED PATCHES
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[3/4] Identifying thermal refugia patches...")
+
+    has_temp   = edges_df["temperature"].notna()
+    from_temps = edges_df.loc[has_temp, ["fromnode", "temperature"]]
+    to_temps   = edges_df.loc[has_temp, ["tonode", "temperature"]].rename(
+        columns={"tonode": "fromnode"}
+    )
+    node_temp_avg = (
+        pd.concat([from_temps, to_temps], ignore_index=True)
+        .groupby("fromnode")["temperature"].mean()
+    )
+    node_temp_avg.index.name = "node"
+
+    node_coords = {}
+    for nid, lon, lat in zip(
+        edges_df["fromnode"].astype(int),
+        edges_df["start_lon"], edges_df["start_lat"]
+    ):
+        if pd.notna(lon) and pd.notna(lat):
+            node_coords[nid] = (lon, lat)
+    for nid, lon, lat in zip(
+        edges_df["tonode"].astype(int),
+        edges_df["end_lon"], edges_df["end_lat"]
+    ):
+        if pd.notna(lon) and pd.notna(lat):
+            node_coords[nid] = (lon, lat)
+
+    all_nodes_set  = set(edges_df["fromnode"]) | set(edges_df["tonode"])
+    node_list      = sorted(all_nodes_set)
+    node_to_idx    = {n: i for i, n in enumerate(node_list)}
+    n_all          = len(node_list)
+
+    rows_fwd = edges_df["fromnode"].map(node_to_idx).values
+    cols_fwd = edges_df["tonode"].map(node_to_idx).values
+    data_fwd = np.ones(len(edges_df), dtype=np.int8)
+
+    adj_full = csr_matrix(
+        (np.concatenate([data_fwd, data_fwd]),
+         (np.concatenate([rows_fwd, cols_fwd]),
+          np.concatenate([cols_fwd, rows_fwd]))),
+        shape=(n_all, n_all)
+    )
+    n_components_full, labels_full = connected_components(adj_full, directed=False)
+    comp_sizes      = np.bincount(labels_full)
+    main_comp_label = np.argmax(comp_sizes)
+    main_comp_nodes = {node_list[i] for i in range(n_all)
+                       if labels_full[i] == main_comp_label}
+
+    coldwater_mask  = node_temp_avg <= COLDWATER_THRESHOLD
+    coldwater_nodes = set(node_temp_avg.index[coldwater_mask])
+    coldwater_main  = coldwater_nodes & main_comp_nodes
+    n_coldwater_nodes = len(coldwater_main)
+
+    print(f"  Main component: {len(main_comp_nodes):,} / {n_all:,} nodes")
+    print(f"  Coldwater nodes: {n_coldwater_nodes:,}")
+
+    cw_edge_mask = (
+        edges_df["fromnode"].isin(coldwater_main) &
+        edges_df["tonode"].isin(coldwater_main)
+    )
+    cw_edges       = edges_df.loc[cw_edge_mask, ["fromnode", "tonode"]]
+    cw_node_list   = sorted(coldwater_main)
+    cw_node_to_idx = {n: i for i, n in enumerate(cw_node_list)}
+    n_cw           = len(cw_node_list)
+
+    if len(cw_edges) > 0:
+        cw_rows = cw_edges["fromnode"].map(cw_node_to_idx).values
+        cw_cols = cw_edges["tonode"].map(cw_node_to_idx).values
+        cw_data = np.ones(len(cw_edges), dtype=np.int8)
+        adj_cw  = csr_matrix(
+            (np.concatenate([cw_data, cw_data]),
+             (np.concatenate([cw_rows, cw_cols]),
+              np.concatenate([cw_cols, cw_rows]))),
+            shape=(n_cw, n_cw)
+        )
+        n_patches, patch_labels = connected_components(adj_cw, directed=False)
+    else:
+        n_patches    = n_cw
+        patch_labels = np.arange(n_cw)
+
+    print(f"  Total coldwater patches: {n_patches:,}")
+    if n_patches != EXPECTED_PATCH_COUNT:
+        print(f"  ⚠ Expected {EXPECTED_PATCH_COUNT:,} (manuscript), found {n_patches:,}")
+
+    from_elevs = edges_df.loc[edges_df["mean_elev_m"].notna(),
+                               ["fromnode", "mean_elev_m"]].rename(
+        columns={"fromnode": "node"})
+    to_elevs   = edges_df.loc[edges_df["mean_elev_m"].notna(),
+                               ["tonode", "mean_elev_m"]].rename(
+        columns={"tonode": "node"})
+    node_elev_avg = (
+        pd.concat([from_elevs, to_elevs], ignore_index=True)
+        .groupby("node")["mean_elev_m"].mean()
+    )
+
+    patch_stats = []
+    for pid in range(n_patches):
+        idx_arr     = np.where(patch_labels == pid)[0]
+        patch_nodes = [cw_node_list[i] for i in idx_arr]
+        n_nodes     = len(patch_nodes)
+
+        temps     = node_temp_avg.reindex(patch_nodes).dropna()
+        mean_temp = temps.mean() if len(temps) > 0 else np.nan
+
+        elevs     = node_elev_avg.reindex(patch_nodes).dropna()
+        mean_elev = elevs.mean() if len(elevs) > 0 else np.nan
+
+        clons = [node_coords[n][0] for n in patch_nodes if n in node_coords]
+        clats = [node_coords[n][1] for n in patch_nodes if n in node_coords]
+
+        patch_stats.append({
+            "rank": 0,
+            "n_nodes": n_nodes,
+            "mean_temp": mean_temp,
+            "mean_elev_m": mean_elev,
+            "centroid_lon": np.mean(clons) if clons else np.nan,
+            "centroid_lat": np.mean(clats) if clats else np.nan,
+        })
+
+    patch_stats.sort(key=lambda p: p["n_nodes"], reverse=True)
+    for i, p in enumerate(patch_stats):
+        p["rank"] = i + 1
+
+    median_patch_size = int(np.median([p["n_nodes"] for p in patch_stats]))
+
+    print(f"\n  Top {TOP_N_LABELS} patches:")
+    for p in patch_stats[:TOP_N_LABELS]:
+        elev_str = f"{p['mean_elev_m']:.0f} m" if not np.isnan(p["mean_elev_m"]) else "N/A"
+        print(f"    #{p['rank']}: {p['n_nodes']:>6,} nodes, "
+              f"mean temp = {p['mean_temp']:.1f}°C, elev ≈ {elev_str}")
+
+    vmin = float(np.floor(valid_temps.min())) if n_valid > 0 else 5.0
+    vmax = float(np.ceil(valid_temps.max()))  if n_valid > 0 else 25.0
+    norm_shared = Normalize(vmin=vmin, vmax=vmax)
+    cmap_shared = plt.cm.RdYlBu_r
+
+    # ── Apply global rcParams ──────────────────────────────────────────
+    mpl.rcParams.update({
+        "font.family":     "sans-serif",
+        "font.size":       FS_TICK,
+        "axes.titlesize":  FS_TITLE,
+        "axes.labelsize":  FS_AXIS,
+        "xtick.labelsize": FS_TICK,
+        "ytick.labelsize": FS_TICK,
+        "legend.fontsize": FS_LEGEND,
+        "axes.linewidth":  1.2,
+    })
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 4A: PANEL A — Spatial distribution map
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n[4/4] Creating figures...")
+    print("\n  ── Panel A: Spatial refugia map ──")
+
+    fig_a, ax_map = plt.subplots(figsize=(13, 11))
+
+    # Stream network background
+    coord_mask = edges_df[coord_cols].notna().all(axis=1)
+    plot_df    = edges_df.loc[coord_mask].copy()
+    segments   = np.column_stack([
+        plot_df["start_lon"].values, plot_df["start_lat"].values,
+        plot_df["end_lon"].values,   plot_df["end_lat"].values,
+    ]).reshape(-1, 2, 2)
+
+    lc = LineCollection(segments, colors="#bbbbbb", linewidths=0.3, alpha=0.45)
+    ax_map.add_collection(lc)
+
+    # Bounding box
+    all_lons = np.concatenate([plot_df["start_lon"].values,
+                                plot_df["end_lon"].values])
+    all_lats = np.concatenate([plot_df["start_lat"].values,
+                                plot_df["end_lat"].values])
+    BBOX = dict(west=all_lons.min(), east=all_lons.max(),
+                south=all_lats.min(), north=all_lats.max())
+
+    # Patch centroids
+    valid_patches = [p for p in patch_stats if not np.isnan(p["centroid_lon"])]
+    n_plotted     = len(valid_patches)
+    print(f"  Plotting {n_plotted:,} / {n_patches:,} patches with valid centroids")
+
+    p_lons  = np.array([p["centroid_lon"] for p in valid_patches])
+    p_lats  = np.array([p["centroid_lat"] for p in valid_patches])
+    p_sizes = np.array([p["n_nodes"]      for p in valid_patches])
+    p_temps = np.array([p["mean_temp"]    for p in valid_patches])
+
+    log_sizes  = np.log10(p_sizes + 1)
+    s_min, s_max = log_sizes.min(), log_sizes.max()
+    norm_sizes = (log_sizes - s_min) / (s_max - s_min) if s_max > s_min \
+        else np.full_like(log_sizes, 0.5)
+    marker_sizes = 20 + norm_sizes * 420
+
+    scatter = ax_map.scatter(
+        p_lons, p_lats, s=marker_sizes, c=p_temps,
+        cmap="RdYlBu_r", vmin=vmin, vmax=vmax,
+        edgecolors="0.25", linewidths=0.5, alpha=0.82, zorder=10,
+    )
+
+    # ── Colorbar anchored to axes height ──────────────────────────────
+    divider = make_axes_locatable(ax_map)
+    cax_a   = divider.append_axes("right", size="4%", pad=0.12)
+    cbar_a  = plt.colorbar(scatter, cax=cax_a)
+    cbar_a.set_label("Mean Patch Temperature (°C)", fontsize=FS_CBAR, labelpad=10)
+    cbar_a.ax.tick_params(labelsize=FS_TICK)
+    # Ticks at round intervals; include 20 °C threshold
+    cbar_ticks = sorted(set(
+        [t for t in [5, 10, 15, COLDWATER_THRESHOLD, 25, 30]
+         if vmin <= t <= vmax]
+    ))
+    cbar_a.set_ticks(cbar_ticks)
+    cbar_a.set_ticklabels([f"{t:.0f}" for t in cbar_ticks])
+    # Mark 20 °C on colorbar
+    cbar_a.ax.axhline(y=COLDWATER_THRESHOLD, color="black",
+                      ls="--", lw=2.0, zorder=5)
+    for lbl, tv in zip(cbar_a.ax.get_yticklabels(), cbar_ticks):
+        if tv == COLDWATER_THRESHOLD:
+            lbl.set_fontweight("bold")
+            lbl.set_fontsize(FS_TICK + 2)
+
+    # ── Label top patches ─────────────────────────────────────────────
+    for p in valid_patches[:TOP_N_LABELS]:
+        label = f"#{p['rank']}\n({p['n_nodes']:,})"
+        ax_map.annotate(
+            label,
+            xy=(p["centroid_lon"], p["centroid_lat"]),
+            xytext=(12, 12), textcoords="offset points",
+            ha="left", va="bottom",
+            fontsize=FS_PATCH_LBL,
+            fontweight="bold" if p["rank"] <= 2 else "normal",
+            bbox=dict(boxstyle="round,pad=0.35", fc="white",
+                      ec="0.35", alpha=0.88),
+            zorder=15,
+        )
+
+    # ── Size legend ───────────────────────────────────────────────────
+    ref_sizes  = [10, 1000, 40000]
+    ref_labels = ["10 nodes", "1,000", "40,000"]
+    legend_handles = []
+    for rs, rl in zip(ref_sizes, ref_labels):
+        ls = np.log10(rs + 1)
+        ms = 20 + ((ls - s_min) / (s_max - s_min)) * 420 if s_max > s_min else 120
+        legend_handles.append(
+            Line2D([0], [0], marker="o", color="w",
+                   markerfacecolor="0.55", markeredgecolor="0.25",
+                   markersize=np.sqrt(ms) * 0.85, label=rl)
+        )
+    ax_map.legend(
+        handles=legend_handles, loc="lower right",
+        fontsize=FS_LEGEND, framealpha=0.92, edgecolor="0.5",
+        title="Patch size", title_fontsize=FS_LEGEND,
+        handletextpad=0.5,
+    )
+
+    # ── Stats box ─────────────────────────────────────────────────────
+    stats_text = (
+        f"Patches      {n_patches:,}\n"
+        f"CW nodes  {n_coldwater_nodes:,}\n"
+        f"Largest    {patch_stats[0]['n_nodes']:,}\n"
+        f"Median     {median_patch_size}"
+    )
+    ax_map.text(
+        0.03, 0.97, stats_text,
+        transform=ax_map.transAxes, fontsize=FS_ANNOT,
+        va="top", ha="left", family="monospace",
+        bbox=dict(boxstyle="round,pad=0.45", fc="white", ec="0.5", alpha=0.92),
+    )
+
+    buf = 0.08
+    ax_map.set_xlim(BBOX["west"] - buf, BBOX["east"] + buf)
+    ax_map.set_ylim(BBOX["south"] - buf, BBOX["north"] + buf)
+    ax_map.set_xlabel("Longitude", fontsize=FS_AXIS)
+    ax_map.set_ylabel("Latitude",  fontsize=FS_AXIS)
+    ax_map.set_title("(A)", fontsize=FS_TITLE, loc="left",
+                     pad=10, fontweight="bold")
+    # set_aspect intentionally omitted: conflicts with make_axes_locatable
+    ax_map.tick_params(labelsize=FS_TICK)
+
+    fig_a.tight_layout()
+    save_figure(fig_a, "Figure2A_refugia_map")
+    if SHOW_FIGURE:
+        plt.show()
+    else:
+        plt.close(fig_a)
+
+    # ─────────────────────────────────────────────────────────────────────
+    # STEP 4B: PANEL B — Top 15 patches bar chart
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n  ── Panel B: Top-patch ranking bar chart ──")
+
+    fig_b, ax_bar = plt.subplots(figsize=(11, 8))
+
+    top_patches = patch_stats[:TOP_N_PATCHES]
+    bar_labels  = [f"#{p['rank']}" for p in top_patches]
+    bar_sizes   = [p["n_nodes"]    for p in top_patches]
+    bar_temps   = [p["mean_temp"]  for p in top_patches]
+
+    bar_colors = [cmap_shared(norm_shared(t)) if not np.isnan(t) else "0.7"
+                  for t in bar_temps]
+
+    y_pos = np.arange(TOP_N_PATCHES)
+    ax_bar.barh(y_pos, bar_sizes, color=bar_colors,
+                edgecolor="0.25", linewidth=0.6, height=0.72, zorder=3)
+
+    # ── Bar end labels (node count + elevation) ───────────────────────
+    for i, p in enumerate(top_patches):
+        elev_str = f"{p['mean_elev_m']:.0f} m" if not np.isnan(p["mean_elev_m"]) else ""
+        offset   = max(bar_sizes) * 0.012
+        label    = f"{p['n_nodes']:,}  ({elev_str})" if elev_str else f"{p['n_nodes']:,}"
+        ax_bar.text(
+            p["n_nodes"] + offset, i, label,
+            va="center", ha="left",
+            fontsize=FS_BAR_LBL, color="0.15",
+        )
+
+    ax_bar.set_yticks(y_pos)
+    ax_bar.set_yticklabels(bar_labels, fontsize=FS_TICK)
+    ax_bar.invert_yaxis()
+    ax_bar.set_xlabel("Number of Nodes", fontsize=FS_AXIS)
+    ax_bar.set_ylabel("Patch Rank",      fontsize=FS_AXIS)
+    ax_bar.set_title("(B)", fontsize=FS_TITLE, loc="left",
+                     pad=10, fontweight="bold")
+    ax_bar.xaxis.grid(True, ls="--", alpha=0.30)
+    ax_bar.set_axisbelow(True)
+    ax_bar.tick_params(labelsize=FS_TICK)
+    ax_bar.set_xlim(0, max(bar_sizes) * 1.30)
+
+    # ── Temperature colorbar anchored to axes height ───────────────────
+    sm = plt.cm.ScalarMappable(cmap=cmap_shared, norm=norm_shared)
+    sm.set_array([])
+    divider_b = make_axes_locatable(ax_bar)
+    cax_b     = divider_b.append_axes("right", size="4%", pad=0.12)
+    cbar_b    = plt.colorbar(sm, cax=cax_b)
+    cbar_b.set_label("Mean Temperature (°C)", fontsize=FS_CBAR, labelpad=10)
+    cbar_b.ax.tick_params(labelsize=FS_TICK)
+    cbar_b.set_ticks(sorted(set(
+        [t for t in [5, 10, 15, COLDWATER_THRESHOLD, 25, 30]
+         if vmin <= t <= vmax]
+    )))
+
+    fig_b.tight_layout()
+    save_figure(fig_b, "Figure2B_refugia_ranking")
+    if SHOW_FIGURE:
+        plt.show()
+    else:
+        plt.close(fig_b)
+
+    # ─────────────────────────────────────────────────────────────────────
+    # SUMMARY
+    # ─────────────────────────────────────────────────────────────────────
+    print("\n" + "=" * 70)
+    print("SUMMARY")
+    print("=" * 70)
+    print(f"  Flowlines loaded:    {n_total:,}")
+    print(f"  Valid temperatures:  {n_valid:,}")
+    print(f"  Coldwater nodes:     {n_coldwater_nodes:,}")
+    print(f"  Total patches:       {n_patches:,}")
+    print(f"  Largest patch:       {patch_stats[0]['n_nodes']:,} nodes")
+    print(f"  Median patch size:   {median_patch_size} nodes")
+    print(f"  Patches plotted:     {n_plotted:,} (with valid centroids)")
+    print("=" * 70)
+
+
+if __name__ == "__main__":
+    main()

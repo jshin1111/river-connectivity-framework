@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+
+
+import os
+import json
+import time
+import warnings
+from datetime import datetime, timezone
+from math import radians, sin, cos, sqrt, atan2
+
+import numpy as np
+import pandas as pd
+import networkx as nx
+from scipy.spatial import cKDTree
+from scipy.stats import spearmanr
+
+warnings.filterwarnings("ignore")
+
+# =============================================================================
+# CONFIG
+# =============================================================================
+INPUT_DIR     = "/gpfs/home/s258630/R/Node and edge/input"
+OUTPUT_DIR    = "/gpfs/home/s258630/R/Node and edge/output"
+FLOWLINE_FILE = "full_hu4_1401_with_coords.csv"
+DAM_FILE      = "NID_dams_hu4_1401.csv"
+DAM_FILE_ALT  = "nid_dams_all.csv"
+
+OUT_JSON     = os.path.join(OUTPUT_DIR, "rpi_sensitivity_v2.json")
+OUT_BARRIERS = os.path.join(OUTPUT_DIR, "rpi_sensitivity_v2_barriers.csv")
+OUT_SUMMARY  = os.path.join(OUTPUT_DIR, "rpi_sensitivity_v2_summary.csv")
+
+COLDWATER_THRESHOLD     = 20.0
+TEMP_LAPSE_RATE         = 6.5e-3
+BASE_TEMP_AT_1500M      = 18.0
+TEMP_CLIP_MIN           = 2.0
+TEMP_CLIP_MAX           = 30.0
+SLOPE_BARRIER_THRESHOLD = 0.08
+DAM_SNAP_RADIUS_KM      = 1.0
+DAM_SNAP_K_NEIGHBORS    = 8
+DAM_HEIGHT_PRIORITY     = ["nid_height", "dam_height", "hydraulic_height"]
+
+PROXY_RMSE_C = 2.0
+TEMP_OFFSETS = [-PROXY_RMSE_C, 0.0, +PROXY_RMSE_C]
+
+# TEST A: urgency band lower bounds. Upper bound is the coldwater threshold.
+URGENCY_BANDS = [(18.0, 20.0), (16.0, 20.0), (14.0, 20.0)]
+
+# TEST B: minimum upstream node count for a barrier to be ranked.
+MIN_U_THRESHOLDS = [0, 10, 100]
+
+U_NORM_METHOD = "minmax"
+TOP_N_COMPARE = 20
+
+
+# =============================================================================
+# HELPERS  (verbatim from the figure scripts)
+# =============================================================================
+def resolve_column(df, canonical, aliases=None):
+    cols = {c.strip().strip("\ufeff").lower(): c for c in df.columns}
+    if canonical.lower() in cols:
+        return cols[canonical.lower()]
+    for a in (aliases or []):
+        if a.lower() in cols:
+            return cols[a.lower()]
+    return None
+
+
+def resolve_columns(df, mapping):
+    return {k: resolve_column(df, k, v) for k, v in mapping.items()}
+
+
+def rename_resolved(df, resolved):
+    rm = {actual: canon for canon, actual in resolved.items()
+          if actual is not None and actual != canon}
+    return df.rename(columns=rm)
+
+
+def estimate_stream_temperature(elev_m, da_km2):
+    return (BASE_TEMP_AT_1500M
+            - TEMP_LAPSE_RATE * (elev_m - 1500.0)
+            + 1.5 * np.log10(da_km2 + 1.0))
+
+
+def haversine_km(lon1, lat1, lon2, lat2):
+    R = 6371.0088
+    p1, p2 = radians(lat1), radians(lat2)
+    dphi = radians(lat2 - lat1)
+    dlam = radians(lon2 - lon1)
+    a = sin(dphi / 2) ** 2 + cos(p1) * cos(p2) * sin(dlam / 2) ** 2
+    return 2 * R * atan2(sqrt(a), sqrt(1 - a))
+
+
+def compute_passability_from_height(h_ft):
+    if pd.isna(h_ft) or h_ft <= 0:
+        return np.nan
+    h = h_ft * 0.3048
+    return 0.5 if h < 4.5 else (0.3 if h < 15 else 0.1)
+
+
+def resolve_dam_height(row):
+    for c in DAM_HEIGHT_PRIORITY:
+        v = row.get(c, np.nan)
+        if pd.notna(v) and v > 0:
+            return float(v)
+    return np.nan
+
+
+def minmax(arr):
+    arr = np.asarray(arr, dtype=float)
+    lo, hi = np.nanmin(arr), np.nanmax(arr)
+    if hi <= lo:
+        return np.full_like(arr, 0.5)
+    return (arr - lo) / (hi - lo)
+
+
+# =============================================================================
+# NETWORK  (identical to v1)
+# =============================================================================
+def build_network():
+    path = os.path.join(INPUT_DIR, FLOWLINE_FILE)
+    edges_df = pd.read_csv(path, encoding="utf-8-sig")
+
+    col_map = {
+        "fromnode":   ["FromNode", "FROMNODE", "from_node", "fnode"],
+        "tonode":     ["ToNode", "TONODE", "to_node", "tnode"],
+        "start_lon":  ["Start_Lon", "START_LON", "startlon"],
+        "start_lat":  ["Start_Lat", "START_LAT", "startlat"],
+        "end_lon":    ["End_Lon", "END_LON", "endlon"],
+        "end_lat":    ["End_Lat", "END_LAT", "endlat"],
+        "totdasqkm":  ["TotDASqKm", "TOTDASQKM", "tot_da_sq_km", "drainage_area"],
+        "maxelevsmo": ["MaxElevSmo", "MAXELEVSMO", "max_elev_smo", "maxelev"],
+        "minelevsmo": ["MinElevSmo", "MINELEVSMO", "min_elev_smo", "minelev"],
+        "slope":      ["Slope", "SLOPE"],
+    }
+    resolved = resolve_columns(edges_df, col_map)
+    edges_df = rename_resolved(edges_df, resolved)
+    for req in ("fromnode", "tonode"):
+        if resolved[req] is None:
+            raise KeyError(f"Required column missing: {req}")
+
+    edges_df = edges_df.dropna(subset=["fromnode", "tonode"])
+    edges_df["fromnode"] = edges_df["fromnode"].astype(int)
+    edges_df["tonode"]   = edges_df["tonode"].astype(int)
+
+    if "slope" in edges_df.columns:
+        edges_df.loc[edges_df["slope"] < 0, "slope"] = np.nan
+        edges_df.loc[edges_df["slope"] > 1, "slope"] = np.nan
+    if "totdasqkm" in edges_df.columns:
+        edges_df.loc[edges_df["totdasqkm"] < 0, "totdasqkm"] = np.nan
+    for ec in ("maxelevsmo", "minelevsmo"):
+        if ec in edges_df.columns:
+            edges_df[ec] = edges_df[ec] / 100.0
+            edges_df.loc[edges_df[ec] < 0, ec] = np.nan
+
+    edges_df["mean_elev_m"] = np.nan
+    if "maxelevsmo" in edges_df.columns and "minelevsmo" in edges_df.columns:
+        edges_df["mean_elev_m"] = (edges_df["maxelevsmo"] + edges_df["minelevsmo"]) / 2.0
+    if "totdasqkm" not in edges_df.columns:
+        edges_df["totdasqkm"] = np.nan
+
+    tmask = edges_df["mean_elev_m"].notna() & edges_df["totdasqkm"].notna()
+    edges_df["temperature"] = np.nan
+    edges_df.loc[tmask, "temperature"] = estimate_stream_temperature(
+        edges_df.loc[tmask, "mean_elev_m"].values,
+        edges_df.loc[tmask, "totdasqkm"].values)
+    edges_df["temperature"] = edges_df["temperature"].clip(TEMP_CLIP_MIN, TEMP_CLIP_MAX)
+
+    ht = edges_df["temperature"].notna()
+    ft = edges_df.loc[ht, ["fromnode", "temperature"]]
+    tt = edges_df.loc[ht, ["tonode", "temperature"]].rename(columns={"tonode": "fromnode"})
+    node_temp_base = (pd.concat([ft, tt], ignore_index=True)
+                      .groupby("fromnode")["temperature"].mean().to_dict())
+
+    G = nx.DiGraph()
+    for fn, tn, slope in zip(edges_df["fromnode"], edges_df["tonode"],
+                             edges_df.get("slope", pd.Series(dtype=float))):
+        attrs = {"passability": 1.0}
+        if pd.notna(slope):
+            attrs["slope"] = float(slope)
+            if slope > SLOPE_BARRIER_THRESHOLD:
+                attrs["passability"] = max(0.0, 1.0 - slope / SLOPE_BARRIER_THRESHOLD)
+        G.add_edge(int(fn), int(tn), **attrs)
+
+    cc = ["start_lon", "start_lat", "end_lon", "end_lat"]
+    hc = edges_df[cc].notna().all(axis=1)
+    cdf = edges_df.loc[hc, ["fromnode", "tonode"] + cc].copy()
+    cdf["mid_lon"] = (cdf["start_lon"] + cdf["end_lon"]) / 2
+    cdf["mid_lat"] = (cdf["start_lat"] + cdf["end_lat"]) / 2
+    edge_coords = list(zip(cdf["mid_lon"], cdf["mid_lat"],
+                           cdf["fromnode"].astype(int), cdf["tonode"].astype(int)))
+
+    largest_cc = max(nx.weakly_connected_components(G), key=len)
+    G_main = G.subgraph(largest_cc).copy()
+    return G, G_main, edge_coords, node_temp_base
+
+
+def snap_dams(G_main, edge_coords):
+    paths = [os.path.join(INPUT_DIR, DAM_FILE),
+             os.path.join(INPUT_DIR, DAM_FILE_ALT),
+             os.path.join(os.path.dirname(INPUT_DIR), DAM_FILE),
+             os.path.join(os.path.dirname(INPUT_DIR), DAM_FILE_ALT)]
+    found = next((p for p in paths if os.path.isfile(p)), None)
+    if found is None:
+        raise FileNotFoundError("No NID dam file found")
+    print(f"  Dam file: {found}")
+
+    dams = pd.read_csv(found, encoding="latin-1")
+    dams.columns = [c.strip().lower() for c in dams.columns]
+    dams = dams.loc[:, ~dams.columns.duplicated(keep="first")].copy()
+    for c in ("latitude", "longitude"):
+        if c in dams.columns:
+            dams[c] = pd.to_numeric(dams[c], errors="coerce")
+    if "all" in os.path.basename(found).lower():
+        lons = [c[0] for c in edge_coords]
+        lats = [c[1] for c in edge_coords]
+        b = 0.1
+        dams = dams[(dams["latitude"] >= min(lats) - b) & (dams["latitude"] <= max(lats) + b) &
+                    (dams["longitude"] >= min(lons) - b) & (dams["longitude"] <= max(lons) + b)].copy()
+    dams = dams.dropna(subset=["latitude", "longitude"])
+    dams["height_ft"] = dams.apply(resolve_dam_height, axis=1)
+
+    pts = np.array([(c[0], c[1]) for c in edge_coords])
+    tree = cKDTree(pts)
+    matched = []
+    for _, dam in dams.iterrows():
+        k = min(DAM_SNAP_K_NEIGHBORS, len(pts))
+        _, idxs = tree.query([dam["longitude"], dam["latitude"]], k=k)
+        idxs = np.atleast_1d(idxs)
+        best_d, best = float("inf"), None
+        for ii in idxs:
+            elon, elat, fn, tn = edge_coords[ii]
+            dd = haversine_km(dam["longitude"], dam["latitude"], elon, elat)
+            if dd < best_d:
+                best_d, best = dd, (fn, tn)
+        if best is None or best_d > DAM_SNAP_RADIUS_KM:
+            continue
+        p = compute_passability_from_height(dam.get("height_ft", np.nan))
+        if pd.isna(p):
+            continue
+        fn, tn = best
+        if G_main.has_edge(fn, tn):
+            G_main[fn][tn]["passability"] = min(
+                G_main[fn][tn].get("passability", 1.0), p)
+        matched.append({
+            "from_node": fn, "to_node": tn,
+            "name": str(dam.get("name", "Unknown")).strip(),
+            "height_ft": dam.get("height_ft", np.nan),
+            "passability": p,
+            "lon": dam["longitude"], "lat": dam["latitude"],
+            "snap_dist_km": best_d,
+        })
+
+    best_by_edge = {}
+    for i, d in enumerate(matched):
+        key = (d["from_node"], d["to_node"])
+        if key not in best_by_edge or d["snap_dist_km"] < matched[best_by_edge[key]]["snap_dist_km"]:
+            best_by_edge[key] = i
+    return [matched[i] for i in sorted(best_by_edge.values())]
+
+
+# =============================================================================
+# UPSTREAM SETS  (computed once; independent of temperature and band)
+# =============================================================================
+def precompute_upstream(G_main, G_rev, matched_dams):
+    out = []
+    for b in matched_dams:
+        u, v = b["from_node"], b["to_node"]
+        if u not in G_main or v not in G_main:
+            continue
+        try:
+            upstream = nx.descendants(G_rev, v)
+        except Exception:
+            continue
+        if not upstream:
+            continue
+        out.append({**b, "upstream": upstream, "U": len(upstream)})
+    return out
+
+
+# =============================================================================
+# RPI UNDER (offset, band, min_U)
+# =============================================================================
+def compute_rpi(barriers, node_temp_base, offset, band, min_u):
+    lo, hi = band
+    node_temp = {n: np.clip(t + offset, TEMP_CLIP_MIN, TEMP_CLIP_MAX)
+                 for n, t in node_temp_base.items()}
+    coldwater = {n for n, t in node_temp.items() if t <= COLDWATER_THRESHOLD}
+
+    rows = []
+    for b in barriers:
+        if b["U"] < min_u:
+            continue
+        ups = b["upstream"]
+        Ui = b["U"]
+        Ci = sum(1 for n in ups if n in coldwater) / Ui
+
+        n_win = n_temp = 0
+        for n in ups:
+            t = node_temp.get(n)
+            if t is not None:
+                n_temp += 1
+                if lo <= t <= hi:
+                    n_win += 1
+        if n_temp == 0:
+            continue
+        Theta = n_win / n_temp
+        Pi = float(b["passability"])
+        rows.append({
+            "from_node": b["from_node"], "to_node": b["to_node"],
+            "name": b["name"], "U": Ui, "C": Ci,
+            "resistance": max(0.0, min(1.0, 1.0 - Pi)),
+            "Theta": Theta, "passability": Pi,
+            "lon": b["lon"], "lat": b["lat"],
+        })
+
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+
+    df["RPI_raw"] = df["U"] * df["C"] * df["resistance"] * df["Theta"]
+    if U_NORM_METHOD == "minmax":
+        df["U_star"] = minmax(df["U"].values)
+    else:
+        umax = df["U"].max()
+        df["U_star"] = df["U"].values / umax if umax > 0 else 0.0
+    df["RPI_norm"] = df["U_star"] * df["C"] * df["resistance"] * df["Theta"]
+    df = df.sort_values("RPI_norm", ascending=False).reset_index(drop=True)
+    df["rank_norm"] = np.arange(1, len(df) + 1)
+    return df
+
+
+def compare(base_df, pert_df, top_n=TOP_N_COMPARE):
+    """Ranking stability between a baseline and a perturbed configuration."""
+    if base_df.empty or pert_df.empty:
+        return {}
+    b = base_df.set_index(["from_node", "to_node"])
+    m = pert_df.set_index(["from_node", "to_node"])
+    common = b.index.intersection(m.index)
+    if len(common) < 3:
+        return {}
+    rho_all, _ = spearmanr(b.loc[common, "RPI_norm"], m.loc[common, "RPI_norm"])
+    topb = [i for i in b.nsmallest(top_n, "rank_norm").index if i in m.index]
+    rho_top, _ = spearmanr(b.loc[topb, "rank_norm"], m.loc[topb, "rank_norm"]) \
+        if len(topb) >= 3 else (np.nan, np.nan)
+    t5 = len(set(b.nsmallest(5, "rank_norm").index) & set(m.nsmallest(5, "rank_norm").index))
+    t10 = len(set(b.nsmallest(10, "rank_norm").index) & set(m.nsmallest(10, "rank_norm").index))
+    return {"spearman_all": float(rho_all), "spearman_top20": float(rho_top),
+            "top5_retained": int(t5), "top10_retained": int(t10),
+            "n_common": int(len(common))}
+
+
+# =============================================================================
+# MAIN
+# =============================================================================
+def main():
+    t0 = time.time()
+    print("=" * 72)
+    print("RPI sensitivity v2: urgency band width and minimum upstream extent")
+    print("=" * 72)
+
+    G, G_main, edge_coords, node_temp_base = build_network()
+    print(f"  Nodes {G.number_of_nodes():,} | edges {G.number_of_edges():,} "
+          f"| main {G_main.number_of_nodes():,}")
+    matched = snap_dams(G_main, edge_coords)
+    print(f"  Dams matched: {len(matched)}")
+
+    G_rev = G_main.reverse()
+    print("  Precomputing upstream node sets ...")
+    barriers = precompute_upstream(G_main, G_rev, matched)
+    print(f"  Barriers with upstream nodes: {len(barriers)}")
+
+    all_barrier_rows = []
+    summary_rows = []
+
+    for band in URGENCY_BANDS:
+        for min_u in MIN_U_THRESHOLDS:
+            cfg = f"band{band[0]:.0f}-{band[1]:.0f}_minU{min_u}"
+            dfs = {}
+            for off in TEMP_OFFSETS:
+                df = compute_rpi(barriers, node_temp_base, off, band, min_u)
+                if df.empty:
+                    continue
+                dfs[off] = df
+                d = df.copy()
+                d["band_lo"] = band[0]
+                d["band_hi"] = band[1]
+                d["min_U"] = min_u
+                d["offset_c"] = off
+                all_barrier_rows.append(d)
+
+            if 0.0 not in dfs:
+                continue
+            base = dfs[0.0]
+            n_theta_pos = int((base["Theta"] > 0).sum())
+            n_total = int(len(base))
+
+            for off in TEMP_OFFSETS:
+                if off == 0.0 or off not in dfs:
+                    continue
+                st = compare(base, dfs[off])
+                summary_rows.append({
+                    "band_lo": band[0], "band_hi": band[1], "min_U": min_u,
+                    "offset_c": off,
+                    "n_barriers": n_total,
+                    "n_Theta_positive": n_theta_pos,
+                    "pct_Theta_positive": 100.0 * n_theta_pos / max(n_total, 1),
+                    "mean_Theta_baseline": float(base["Theta"].mean()),
+                    "max_Theta_baseline": float(base["Theta"].max()),
+                    **st,
+                })
+
+    summary = pd.DataFrame(summary_rows)
+    barriers_out = pd.concat(all_barrier_rows, ignore_index=True) if all_barrier_rows else pd.DataFrame()
+
+    print("\n  " + "=" * 70)
+    print("  TEST A/B RESULTS  (stability of RPI_norm under +/- "
+          f"{PROXY_RMSE_C:.1f} C)")
+    print("  " + "-" * 70)
+    print("  {:<12s} {:>6s} {:>6s} {:>9s} {:>8s} {:>10s} {:>7s} {:>8s}".format(
+        "band", "minU", "n", "Theta>0", "offset", "rho(top20)", "top5", "top10"))
+    print("  " + "-" * 70)
+    for _, r in summary.iterrows():
+        print("  {:<12s} {:>6.0f} {:>6.0f} {:>8.0f}% {:>+8.1f} {:>10.4f} {:>5.0f}/5 {:>6.0f}/10".format(
+            f"{r.band_lo:.0f}-{r.band_hi:.0f}", r.min_U, r.n_barriers,
+            r.pct_Theta_positive, r.offset_c, r.spearman_top20,
+            r.top5_retained, r.top10_retained))
+    print("  " + "=" * 70)
+    print("\n  Read this table before writing Section 4.7. If a wider band or a")
+    print("  minimum-U threshold does NOT raise rho(top20) and top5 retention,")
+    print("  say so; do not assert an improvement the run does not show.")
+
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    summary.to_csv(OUT_SUMMARY, index=False)
+    if not barriers_out.empty:
+        barriers_out.to_csv(OUT_BARRIERS, index=False)
+
+    payload = {
+        "summary": summary.to_dict(orient="records"),
+        "urgency_bands_tested": [list(b) for b in URGENCY_BANDS],
+        "min_U_thresholds_tested": MIN_U_THRESHOLDS,
+        "temp_offsets_c": TEMP_OFFSETS,
+        "proxy_rmse_c": PROXY_RMSE_C,
+        "coldwater_threshold_c": COLDWATER_THRESHOLD,
+        "U_norm_method": U_NORM_METHOD,
+        "n_dams_matched": int(len(matched)),
+        "n_barriers_with_upstream": int(len(barriers)),
+        "note": ("Offsets represent proxy model error, not climate warming. "
+                 "Band and min-U variants are diagnostic tests of RPI "
+                 "formulation sensitivity, not alternative reported indices."),
+        "script": "rpi_threshold_sensitivity_v2.py",
+        "generated_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    with open(OUT_JSON, "w") as f:
+        json.dump(payload, f, indent=2)
+
+    print(f"\n  Wrote {OUT_SUMMARY}")
+    print(f"  Wrote {OUT_BARRIERS}")
+    print(f"  Wrote {OUT_JSON}")
+    print(f"  Total time: {time.time() - t0:.1f}s")
+
+
+if __name__ == "__main__":
+    main()

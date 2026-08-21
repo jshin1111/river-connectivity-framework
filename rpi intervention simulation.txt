@@ -1,0 +1,765 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+
+
+import os
+import json
+import pickle
+import time
+from collections import defaultdict
+from datetime import datetime, timezone
+from math import radians, sin, cos, sqrt, atan2
+
+import numpy as np
+import pandas as pd
+import networkx as nx
+
+try:
+    from tqdm import tqdm
+except Exception:
+    def tqdm(x, **k):
+        return x
+
+import warnings
+warnings.filterwarnings("ignore")
+
+# =============================================================================
+# CONFIG  (values shared with the figure scripts are repeated verbatim)
+# =============================================================================
+INPUT_DIR     = "/gpfs/home/s258630/R/Node and edge/input"
+OUTPUT_DIR    = "/gpfs/home/s258630/R/Node and edge/output"
+FLOWLINE_FILE = "full_hu4_1401_with_coords.csv"
+DAM_FILE      = "NID_dams_hu4_1401.csv"
+DAM_FILE_ALT  = "nid_dams_all.csv"
+
+OUT_JSON      = os.path.join(OUTPUT_DIR, "rpi_intervention_simulation.json")
+OUT_CSV       = os.path.join(OUTPUT_DIR, "rpi_intervention_simulation.csv")
+OUT_CSV_DECOM = os.path.join(OUTPUT_DIR, "ce_barrier_type_decomposition.csv")
+
+COLDWATER_THRESHOLD     = 20.0
+THERMAL_URGENCY_LOW     = 18.0
+THERMAL_URGENCY_HIGH    = 20.0
+TEMP_LAPSE_RATE         = 6.5e-3
+BASE_TEMP_AT_1500M      = 18.0
+TEMP_CLIP_MIN           = 2.0
+TEMP_CLIP_MAX           = 30.0
+SLOPE_BARRIER_THRESHOLD = 0.08
+DAM_SNAP_RADIUS_KM      = 1.0
+DAM_SNAP_K_NEIGHBORS    = 8
+DAM_HEIGHT_PRIORITY     = ["nid_height", "dam_height", "hydraulic_height"]
+DISPERSAL_SCALE_LAMBDA  = 20.0
+MAX_FISH_MOVEMENT_KM    = 50.0
+
+CE_TOTAL_SAMPLE_SIZE    = 2000
+CE_PAIRWISE_SAMPLE_SIZE = 1000
+RANDOM_SEED             = 42
+
+TOP_N_PRIORITIES = 20     # barriers simulated individually
+TOP_K_CUMULATIVE = 3      # structures removed jointly (the thermally robust set)
+RETROFIT_P       = 0.5    # small-structure passability, Methods 2.3
+N_NULL_DRAWS     = 100    # random draws of TOP_N_PRIORITIES dams
+HCI_SAMPLE_SIZE  = 5000   # matches Figure5 / Figure9
+RUN_HCI          = True   # set False to skip the BFS block entirely
+
+
+# =============================================================================
+# HELPERS  (verbatim from the figure scripts)
+# =============================================================================
+def resolve_column(df, canonical, aliases=None):
+    cols = {c.strip().strip("\ufeff").lower(): c for c in df.columns}
+    if canonical.lower() in cols:
+        return cols[canonical.lower()]
+    for a in (aliases or []):
+        if a.lower() in cols:
+            return cols[a.lower()]
+    return None
+
+
+def resolve_columns(df, mapping):
+    return {k: resolve_column(df, k, v) for k, v in mapping.items()}
+
+
+def rename_resolved(df, resolved):
+    rm = {actual: canon for canon, actual in resolved.items()
+          if actual is not None and actual != canon}
+    return df.rename(columns=rm)
+
+
+def estimate_stream_temperature(elev_m, da_km2):
+    return (BASE_TEMP_AT_1500M - TEMP_LAPSE_RATE * (elev_m - 1500.0)
+            + 1.5 * np.log10(da_km2 + 1.0))
+
+
+def haversine_km(lon1, lat1, lon2, lat2):
+    R = 6371.0088
+    p1, p2 = radians(lat1), radians(lat2)
+    dphi = radians(lat2 - lat1)
+    dlam = radians(lon2 - lon1)
+    a = sin(dphi / 2) ** 2 + cos(p1) * cos(p2) * sin(dlam / 2) ** 2
+    return 2 * R * atan2(sqrt(a), sqrt(1 - a))
+
+
+def compute_passability_from_height(h_ft):
+    if pd.isna(h_ft) or h_ft <= 0:
+        return np.nan
+    h = h_ft * 0.3048
+    return 0.5 if h < 4.5 else (0.3 if h < 15 else 0.1)
+
+
+def resolve_dam_height(row):
+    for c in DAM_HEIGHT_PRIORITY:
+        v = row.get(c, np.nan)
+        if pd.notna(v) and v > 0:
+            return float(v)
+    return np.nan
+
+
+# =============================================================================
+# BUILD NETWORK
+# =============================================================================
+def build_network():
+    path = os.path.join(INPUT_DIR, FLOWLINE_FILE)
+    edges_df = pd.read_csv(path, encoding="utf-8-sig")
+
+    col_map = {
+        "fromnode":   ["FromNode", "FROMNODE", "from_node", "fnode"],
+        "tonode":     ["ToNode", "TONODE", "to_node", "tnode"],
+        "start_lon":  ["Start_Lon", "START_LON", "startlon"],
+        "start_lat":  ["Start_Lat", "START_LAT", "startlat"],
+        "end_lon":    ["End_Lon", "END_LON", "endlon"],
+        "end_lat":    ["End_Lat", "END_LAT", "endlat"],
+        "lengthkm":   ["LengthKM", "LENGTHKM", "length_km", "length"],
+        "totdasqkm":  ["TotDASqKm", "TOTDASQKM", "tot_da_sq_km", "drainage_area"],
+        "maxelevsmo": ["MaxElevSmo", "MAXELEVSMO", "max_elev_smo", "maxelev"],
+        "minelevsmo": ["MinElevSmo", "MINELEVSMO", "min_elev_smo", "minelev"],
+        "slope":      ["Slope", "SLOPE"],
+        "streamorde": ["StreamOrde", "STREAMORDE", "stream_order", "strahler"],
+    }
+    resolved = resolve_columns(edges_df, col_map)
+    edges_df = rename_resolved(edges_df, resolved)
+    for req in ("fromnode", "tonode"):
+        if resolved[req] is None:
+            raise KeyError(f"Required column missing: {req}")
+
+    edges_df = edges_df.dropna(subset=["fromnode", "tonode"])
+    edges_df["fromnode"] = edges_df["fromnode"].astype(int)
+    edges_df["tonode"]   = edges_df["tonode"].astype(int)
+
+    if "slope" in edges_df.columns:
+        edges_df.loc[edges_df["slope"] < 0, "slope"] = np.nan
+        edges_df.loc[edges_df["slope"] > 1, "slope"] = np.nan
+    if "totdasqkm" in edges_df.columns:
+        edges_df.loc[edges_df["totdasqkm"] < 0, "totdasqkm"] = np.nan
+    for ec in ("maxelevsmo", "minelevsmo"):
+        if ec in edges_df.columns:
+            edges_df[ec] = edges_df[ec] / 100.0
+            edges_df.loc[edges_df[ec] < 0, ec] = np.nan
+
+    edges_df["mean_elev_m"] = np.nan
+    if "maxelevsmo" in edges_df.columns and "minelevsmo" in edges_df.columns:
+        edges_df["mean_elev_m"] = (edges_df["maxelevsmo"] + edges_df["minelevsmo"]) / 2.0
+    if "totdasqkm" not in edges_df.columns:
+        edges_df["totdasqkm"] = np.nan
+
+    tmask = edges_df["mean_elev_m"].notna() & edges_df["totdasqkm"].notna()
+    edges_df["temperature"] = np.nan
+    edges_df.loc[tmask, "temperature"] = estimate_stream_temperature(
+        edges_df.loc[tmask, "mean_elev_m"].values,
+        edges_df.loc[tmask, "totdasqkm"].values)
+    edges_df["temperature"] = edges_df["temperature"].clip(TEMP_CLIP_MIN, TEMP_CLIP_MAX)
+
+    # Node temperature = mean of incident edge temperatures. This matches
+    # Figure3 and Figure9. (Figure6 averages elevation and drainage area first
+    # and then applies the formula, which is NOT equivalent because of the
+    # log10 term; that discrepancy is flagged separately and not resolved here.)
+    ht = edges_df["temperature"].notna()
+    ft = edges_df.loc[ht, ["fromnode", "temperature"]]
+    tt = edges_df.loc[ht, ["tonode", "temperature"]].rename(columns={"tonode": "fromnode"})
+    node_temp_avg = (pd.concat([ft, tt], ignore_index=True)
+                     .groupby("fromnode")["temperature"].mean().to_dict())
+
+    # NOTE ON A FABRICATED VALUE INHERITED FROM ce_barrier_distance_decomposition.py:
+    # edges with no usable `lengthkm` are assigned length = 1.0 km. That number
+    # is invented, not measured, and it feeds the distance-decay kernel. It is
+    # retained here ONLY so this run reproduces the reported CE; the count is
+    # printed so its influence can be judged. The figure scripts behave
+    # differently: they omit `length` entirely for such edges, and their HCI
+    # traversal then refuses to cross them. The two treatments are not
+    # equivalent (see the HCI note in main()).
+    n_default_len = 0
+    G = nx.DiGraph()
+    for fn, tn, length, slope, so in zip(
+            edges_df["fromnode"], edges_df["tonode"],
+            edges_df.get("lengthkm", pd.Series(dtype=float)),
+            edges_df.get("slope", pd.Series(dtype=float)),
+            edges_df.get("streamorde", pd.Series(dtype=float))):
+        has_len = pd.notna(length) and length > 0
+        if not has_len:
+            n_default_len += 1
+        attrs = {"length": float(length) if has_len else 1.0,
+                 "has_measured_length": bool(has_len),
+                 # p_slope: geomorphic component. p_dam: anthropogenic component.
+                 # p_up: effective value, min() of the two, matching the figure
+                 # scripts. Keeping the components separate is what makes the
+                 # barrier-type decomposition attributable; collapsing them into
+                 # p_up alone credits dam removal with undoing waterfalls.
+                 "p_slope": 1.0, "p_dam": 1.0,
+                 "barrier_type": None, "p_up": 1.0}
+        if pd.notna(so):
+            attrs["stream_order"] = int(so)
+        if pd.notna(slope) and slope > SLOPE_BARRIER_THRESHOLD:
+            attrs["barrier_type"] = "slope"
+            attrs["p_slope"] = max(0.0, 1.0 - slope / SLOPE_BARRIER_THRESHOLD)
+            attrs["p_up"] = attrs["p_slope"]
+        G.add_edge(int(fn), int(tn), **attrs)
+
+    cc = ["start_lon", "start_lat", "end_lon", "end_lat"]
+    hc = edges_df[cc].notna().all(axis=1)
+    cdf = edges_df.loc[hc, ["fromnode", "tonode"] + cc].copy()
+    cdf["mid_lon"] = (cdf["start_lon"] + cdf["end_lon"]) / 2
+    cdf["mid_lat"] = (cdf["start_lat"] + cdf["end_lat"]) / 2
+    edge_coords = list(zip(cdf["mid_lon"], cdf["mid_lat"],
+                           cdf["fromnode"].astype(int), cdf["tonode"].astype(int)))
+
+    largest_cc = max(nx.weakly_connected_components(G), key=len)
+    G_main = G.subgraph(largest_cc).copy()
+    return G, G_main, edge_coords, node_temp_avg, n_default_len
+
+
+def snap_dams(G_main, edge_coords):
+    """Tag dam edges and return a record per snapped dam (with name and height)."""
+    from scipy.spatial import cKDTree
+    paths = [os.path.join(INPUT_DIR, DAM_FILE),
+             os.path.join(INPUT_DIR, DAM_FILE_ALT),
+             os.path.join(os.path.dirname(INPUT_DIR), DAM_FILE),
+             os.path.join(os.path.dirname(INPUT_DIR), DAM_FILE_ALT)]
+    found = next((p for p in paths if os.path.isfile(p)), None)
+    if found is None:
+        raise FileNotFoundError("No NID dam file found; searched:\n" +
+                                "\n".join("  " + p for p in paths))
+    print(f"  dam file: {found}")
+
+    dams = pd.read_csv(found, encoding="latin-1")
+    dams.columns = [c.strip().lower() for c in dams.columns]
+    dams = dams.loc[:, ~dams.columns.duplicated(keep="first")].copy()
+    for c in ("latitude", "longitude"):
+        if c in dams.columns:
+            dams[c] = pd.to_numeric(dams[c], errors="coerce")
+    if "all" in os.path.basename(found).lower():
+        lons = [c[0] for c in edge_coords]
+        lats = [c[1] for c in edge_coords]
+        b = 0.1
+        dams = dams[(dams["latitude"] >= min(lats) - b) & (dams["latitude"] <= max(lats) + b) &
+                    (dams["longitude"] >= min(lons) - b) & (dams["longitude"] <= max(lons) + b)].copy()
+    dams = dams.dropna(subset=["latitude", "longitude"])
+    dams["height_ft"] = dams.apply(resolve_dam_height, axis=1)
+
+    pts = np.array([(c[0], c[1]) for c in edge_coords])
+    tree = cKDTree(pts)
+    records = []
+    for _, dam in dams.iterrows():
+        k = min(DAM_SNAP_K_NEIGHBORS, len(pts))
+        _, idxs = tree.query([dam["longitude"], dam["latitude"]], k=k)
+        idxs = np.atleast_1d(idxs)
+        best_d, best = float("inf"), None
+        for ii in idxs:
+            elon, elat, fn, tn = edge_coords[ii]
+            dd = haversine_km(dam["longitude"], dam["latitude"], elon, elat)
+            if dd < best_d:
+                best_d, best = dd, (fn, tn)
+        if best is None or best_d > DAM_SNAP_RADIUS_KM:
+            continue
+        dp = compute_passability_from_height(dam["height_ft"])
+        if pd.isna(dp):
+            continue
+        fn, tn = best
+        if not G_main.has_edge(fn, tn):
+            continue
+        d = G_main[fn][tn]
+        # Record the dam component alongside, not on top of, the slope component.
+        # barrier_type becomes 'dam+slope' where both are present so the
+        # decomposition can attribute each correctly.
+        d["p_dam"] = min(d.get("p_dam", 1.0), dp)
+        d["barrier_type"] = ("dam+slope" if d.get("p_slope", 1.0) < 1.0 else "dam")
+        d["p_up"] = min(d.get("p_slope", 1.0), d["p_dam"])
+        nm = dam.get("name", "Unknown")
+        records.append({
+            "from_node": fn, "to_node": tn,
+            "name": str(nm).strip() if pd.notna(nm) else "Unknown",
+            "height_ft": dam["height_ft"],
+            # p_height: this dam's own height-based value. Figure3 computes RPI
+            # from exactly this, so RPI must use it to reproduce the ranking.
+            "p_height": float(dp),
+            "snap_dist_km": best_d,
+        })
+
+    # One record per edge, nearest snap wins (matches Figure3 deduplication).
+    best_by_edge = {}
+    for r in records:
+        key = (r["from_node"], r["to_node"])
+        if key not in best_by_edge or r["snap_dist_km"] < best_by_edge[key]["snap_dist_km"]:
+            best_by_edge[key] = r
+    out = list(best_by_edge.values())
+
+    # p_edge: the FINAL passability carried by the edge after all snaps and the
+    # slope baseline have been min()-combined. Where two dams snapped to one
+    # edge, or a dam sits on a slope-barrier edge, p_edge != p_height. CE
+    # rescaling must use p_edge (the value actually in the cached path product);
+    # RPI must use p_height (what Figure3 used). Conflating them is silently wrong.
+    n_diff = 0
+    n_blocked = 0
+    for r in out:
+        e = G_main[r["from_node"]][r["to_node"]]
+        r["p_edge"]  = float(e["p_up"])
+        r["p_slope"] = float(e.get("p_slope", 1.0))
+        if abs(r["p_edge"] - r["p_height"]) > 1e-12:
+            n_diff += 1
+        if r["p_slope"] <= 0.0:
+            n_blocked += 1
+    if n_diff:
+        print(f"  NOTE: {n_diff} dam edge(s) where final edge passability differs "
+              f"from the dam's own height-based value (co-located dams or "
+              f"dam-on-slope-barrier edges).")
+    if n_blocked:
+        print(f"  NOTE: {n_blocked} dam(s) sit on edges whose natural gradient "
+              f"already gives passability 0. Removing these dams cannot restore "
+              f"passage; their simulated gain is exactly zero by construction.")
+    return out
+
+
+# =============================================================================
+# RPI  (arithmetic identical to Figure3_restoration_priorities.py Step 5)
+# =============================================================================
+def compute_rpi(G_main, dam_records, node_temp_avg, coldwater_nodes):
+    G_rev = G_main.reverse()
+    out, n_skipped = [], 0
+    for b in tqdm(dam_records, desc="  RPI"):
+        u, v = b["from_node"], b["to_node"]
+        try:
+            upstream = nx.descendants(G_rev, v)
+        except Exception:
+            upstream = set()
+        if not upstream:
+            n_skipped += 1
+            continue
+        Ui = len(upstream)
+        Ci = sum(1 for n in upstream if n in coldwater_nodes) / Ui
+        Pi = float(b["p_height"])          # Figure3 uses the height-based value
+        one_minus_Pi = max(0.0, min(1.0, 1.0 - Pi))
+        n_in_window = n_with_temp = 0
+        for n in upstream:
+            t = node_temp_avg.get(n)
+            if t is not None:
+                n_with_temp += 1
+                if THERMAL_URGENCY_LOW <= t <= THERMAL_URGENCY_HIGH:
+                    n_in_window += 1
+        if n_with_temp == 0:
+            n_skipped += 1
+            continue
+        Theta = n_in_window / n_with_temp
+        out.append({**b,
+                    "U_upstream": Ui,
+                    "C_coldwater_frac": Ci,
+                    "Theta_urgency": Theta,
+                    "RPI": Ui * Ci * one_minus_Pi * Theta})
+    out.sort(key=lambda x: x["RPI"], reverse=True)
+    return out, n_skipped
+
+
+# =============================================================================
+# PATH CACHE  (one Dijkstra pass; supports every treatment)
+# =============================================================================
+def build_path_cache(G_main, node_temp_avg, dam_edge_index):
+    """Return (cache, totals, n_ordered, n_connected).
+
+    cache : dict  frozenset(dam edge ids on path) -> summed baseline contribution
+    totals: dict with CE numerators for the barrier-type decomposition
+    """
+    q = {n: (1.0 if node_temp_avg.get(n, 99) <= COLDWATER_THRESHOLD else 0.0)
+         for n in G_main.nodes()}
+
+    order_counts = defaultdict(list)
+    for n in G_main.nodes():
+        so = 1
+        for _, _, d in G_main.out_edges(n, data=True):
+            so = max(so, int(d.get("stream_order", 1)))
+        order_counts[so].append(n)
+
+    np.random.seed(RANDOM_SEED)
+    total = sum(len(v) for v in order_counts.values())
+    strat = []
+    for o in sorted(order_counts):
+        nodes = order_counts[o]
+        k = min(len(nodes), max(1, int(CE_TOTAL_SAMPLE_SIZE * len(nodes) / total)))
+        strat.extend(np.random.choice(nodes, k, replace=False))
+    if len(strat) > CE_PAIRWISE_SAMPLE_SIZE:
+        np.random.seed(RANDOM_SEED)
+        pair_nodes = list(np.random.choice(strat, CE_PAIRWISE_SAMPLE_SIZE, replace=False))
+    else:
+        pair_nodes = strat
+    npn = len(pair_nodes)
+    n_ordered = npn * (npn - 1)
+
+    UG = G_main.to_undirected()
+    cache = defaultdict(float)
+    tot_nobar = tot_damsrem = tot_slopererm = tot_full = 0.0
+    n_connected = 0
+
+    for i in tqdm(range(npn), desc="  pairs"):
+        s = pair_nodes[i]
+        try:
+            dist, paths = nx.single_source_dijkstra(UG, s, weight="length")
+        except Exception:
+            continue
+        for j in range(npn):
+            if j == i:
+                continue
+            t = pair_nodes[j]
+            path = paths.get(t)
+            if not path or len(path) < 2:
+                continue
+            d_tot = dist.get(t, float("inf"))
+            if not np.isfinite(d_tot):
+                continue
+            P_eff = P_slope = P_dam = 1.0
+            hit = []
+            for a, b in zip(path[:-1], path[1:]):
+                e = G_main[a][b] if G_main.has_edge(a, b) else G_main[b][a]
+                ps = e.get("p_slope", 1.0)
+                pd_ = e.get("p_dam", 1.0)
+                if ps < 1.0 or pd_ < 1.0:
+                    P_slope *= ps
+                    P_dam   *= pd_
+                    P_eff   *= e["p_up"]          # = min(ps, pd_)
+                    if pd_ < 1.0:
+                        eid = dam_edge_index.get((a, b), dam_edge_index.get((b, a)))
+                        if eid is not None:
+                            hit.append(eid)
+            dq = np.exp(-d_tot / DISPERSAL_SCALE_LAMBDA) * q[t]
+            # Each condition applies min() semantics consistently: removing dams
+            # leaves the slope product, removing slope leaves the dam product.
+            tot_nobar     += dq
+            tot_damsrem   += P_slope * dq
+            tot_slopererm += P_dam * dq
+            tot_full      += P_eff * dq
+            cache[frozenset(hit)] += P_eff * dq
+            n_connected += 1
+
+    totals = {"nobar": tot_nobar, "dams_removed": tot_damsrem,
+              "slope_removed": tot_slopererm, "full": tot_full}
+    return dict(cache), totals, n_ordered, n_connected, pair_nodes
+
+
+def ce_under_modification(cache, n_ordered, modified):
+    """CE when dam edges in `modified` (dict eid -> new passability) are changed.
+
+    Exact: for each cached key, scale the stored baseline by the product of
+    (p_new / p_old) over modified edges lying on that key's paths.
+    """
+    # The rescaling identity needs p_old > 0. The one exception is a treatment
+    # that changes nothing (p_new == p_old), which is exact at any p_old and
+    # arises legitimately where a dam sits on an already-impassable gradient.
+    for eid, (p_new, p_old) in modified.items():
+        if p_old <= 0.0 and p_new != p_old:
+            raise ValueError(
+                f"edge {eid} has baseline passability {p_old} but the treatment "
+                f"sets it to {p_new}; the cached rescaling is invalid and would "
+                f"understate the effect. Re-enumerate paths for this treatment.")
+    active = {eid: (pn, po) for eid, (pn, po) in modified.items() if pn != po}
+    if not active:
+        return sum(cache.values()) / n_ordered if n_ordered else 0.0
+    num = 0.0
+    for key, base in cache.items():
+        if not key:
+            num += base
+            continue
+        ratio = 1.0
+        for eid in key:
+            if eid in active:
+                p_new, p_old = active[eid]
+                ratio *= p_new / p_old
+        num += base * ratio
+    return num / n_ordered if n_ordered else 0.0
+
+
+# =============================================================================
+# HCI  (BFS; identical traversal to Figure9 / Figure5)
+# =============================================================================
+def mean_hci(G_main, node_temp_avg, sample_nodes, overrides=None,
+             block_unmeasured_length=True):
+    """overrides: dict (u,v) -> passability applied in both orientations.
+
+    block_unmeasured_length=True reproduces the figure scripts, which store no
+    `length` attribute for edges lacking `lengthkm` and whose traversal then
+    skips them. Setting it False would let the BFS cross those edges at the
+    invented 1 km default and would inflate HCI relative to the published value.
+    """
+    overrides = overrides or {}
+    hq = {n: (1.0 if t <= COLDWATER_THRESHOLD else 0.0)
+          for n, t in node_temp_avg.items() if n in G_main}
+    UG = G_main.to_undirected()
+    vals = []
+    for source in tqdm(sample_nodes, desc="  HCI"):
+        if hq.get(source) is None:
+            continue
+        accessible = total_h = 0.0
+        visited = {source: (0.0, 1.0)}
+        queue = [(source, 0.0, 1.0)]
+        while queue:
+            cur, dist, cp = queue.pop(0)
+            h = hq.get(cur)
+            if h is not None:
+                total_h += h
+                accessible += h * cp * np.exp(-dist / DISPERSAL_SCALE_LAMBDA)
+            for nb in UG.neighbors(cur):
+                if nb in visited:
+                    continue
+                if G_main.has_edge(cur, nb):
+                    ed, key = G_main[cur][nb], (cur, nb)
+                elif G_main.has_edge(nb, cur):
+                    ed, key = G_main[nb][cur], (nb, cur)
+                else:
+                    continue
+                if block_unmeasured_length and not ed.get("has_measured_length", True):
+                    continue
+                elen = ed.get("length")
+                if elen is None:
+                    continue
+                p = overrides.get(key, ed.get("p_up", 1.0))
+                nd, npass = dist + elen, cp * p
+                if nd <= MAX_FISH_MOVEMENT_KM and npass > 0.01:
+                    visited[nb] = (nd, npass)
+                    queue.append((nb, nd, npass))
+        if total_h > 0:
+            vals.append(accessible / total_h)
+    return float(np.mean(vals)) if vals else float("nan"), len(vals)
+
+
+# =============================================================================
+# MAIN
+# =============================================================================
+def main():
+    t0 = time.time()
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    print("=" * 72)
+    print("RPI intervention simulation  (Reviewer #2, Comments 5 and 6)")
+    print("=" * 72)
+
+    print("\n[1/6] Building network...")
+    G, G_main, edge_coords, node_temp_avg, n_default_len = build_network()
+    coldwater_nodes = {n for n, t in node_temp_avg.items() if t <= COLDWATER_THRESHOLD}
+    n_slope = sum(1 for _, _, d in G_main.edges(data=True)
+                  if d.get("barrier_type") == "slope")
+    print(f"  nodes {G.number_of_nodes():,} | edges {G.number_of_edges():,} | "
+          f"main {G_main.number_of_nodes():,} | slope barriers {n_slope:,}")
+    if n_default_len:
+        print(f"  WARNING: {n_default_len:,} edge(s) lack a measured length and "
+              f"carry the invented 1.0 km default in the distance-decay kernel "
+              f"({100*n_default_len/G.number_of_edges():.2f}% of edges). "
+              f"They are excluded from the HCI traversal, matching the figure scripts.")
+
+    print("\n[2/6] Snapping dams...")
+    dam_records = snap_dams(G_main, edge_coords)
+    print(f"  dams snapped to distinct edges: {len(dam_records):,}")
+    dam_edge_index = {(r["from_node"], r["to_node"]): i
+                      for i, r in enumerate(dam_records)}
+
+    print("\n[3/6] Computing RPI...")
+    rpi, n_skipped = compute_rpi(G_main, dam_records, node_temp_avg, coldwater_nodes)
+    print(f"  dams ranked: {len(rpi):,} | skipped: {n_skipped}")
+    print(f"  {'#':>3} {'name':<30} {'RPI':>12} {'U':>9} {'C':>6} {'Theta':>7} {'p':>5}")
+    for i, p in enumerate(rpi[:TOP_N_PRIORITIES]):
+        print(f"  {i+1:>3} {p['name'][:30]:<30} {p['RPI']:>12,.0f} "
+              f"{p['U_upstream']:>9,} {p['C_coldwater_frac']:>6.2f} "
+              f"{p['Theta_urgency']:>7.3f} {p['p_height']:>5.2f}")
+
+    top = rpi[:TOP_N_PRIORITIES]
+    top_eids = [dam_edge_index[(r["from_node"], r["to_node"])] for r in top]
+
+    print("\n[4/6] Enumerating paths (single Dijkstra pass)...")
+    # The pass is deterministic given the network, the seed, and the sampling
+    # constants, so it is cached to disk. CACHE_VERSION must be bumped whenever
+    # what is accumulated changes, or a stale cache will be silently reused.
+    CACHE_VERSION = 2
+    cache_path = os.path.join(
+        OUTPUT_DIR, f"path_cache_v{CACHE_VERSION}_"
+                    f"{CE_PAIRWISE_SAMPLE_SIZE}_{RANDOM_SEED}.pkl")
+    reused = False
+    if os.path.isfile(cache_path):
+        with open(cache_path, "rb") as f:
+            blob = pickle.load(f)
+        if (blob.get("n_dams") == len(dam_records)
+                and blob.get("n_edges") == G.number_of_edges()):
+            cache, totals = blob["cache"], blob["totals"]
+            n_ordered, n_connected = blob["n_ordered"], blob["n_connected"]
+            pair_nodes = blob["pair_nodes"]
+            reused = True
+            print(f"  reused cached pass: {cache_path}")
+        else:
+            print("  cache present but network fingerprint differs; recomputing")
+    if not reused:
+        cache, totals, n_ordered, n_connected, pair_nodes = build_path_cache(
+            G_main, node_temp_avg, dam_edge_index)
+        with open(cache_path, "wb") as f:
+            pickle.dump({"cache": cache, "totals": totals,
+                         "n_ordered": n_ordered, "n_connected": n_connected,
+                         "pair_nodes": pair_nodes,
+                         "n_dams": len(dam_records),
+                         "n_edges": G.number_of_edges()}, f)
+        print(f"  wrote {cache_path}")
+    CE_full = totals["full"] / n_ordered
+    CE_nobar = totals["nobar"] / n_ordered
+    # Keys are named by the INTERVENTION, not by the surviving factor, because
+    # the inverse reading is the obvious way to misreport these two numbers.
+    CE_dams_removed  = totals["dams_removed"] / n_ordered
+    CE_slope_removed = totals["slope_removed"] / n_ordered
+    print(f"  connected sampled pairs: {n_connected:,} / {n_ordered:,} "
+          f"({100*n_connected/n_ordered:.1f}%)")
+    print(f"  distinct path signatures cached: {len(cache):,}")
+
+    print("\n  COMMENT 6 -- barrier-type decomposition (same pair set)")
+    print("  " + "-" * 68)
+    print(f"  {'condition':<44}{'CE':>14}")
+    print(f"  {'CE_full (dams + slope + distance + thermal)':<44}{CE_full:>14.6g}")
+    print(f"  {'dams removed, slope retained':<44}{CE_dams_removed:>14.6g}")
+    print(f"  {'slope removed, dams retained':<44}{CE_slope_removed:>14.6g}")
+    print(f"  {'all barriers removed (distance + thermal)':<44}{CE_nobar:>14.6g}")
+    print("  " + "-" * 68)
+    decom = pd.DataFrame([
+        {"condition": "CE_full", "CE": CE_full,
+         "note": "dams + slope barriers + distance-decay + thermal"},
+        {"condition": "CE_dams_removed", "CE": CE_dams_removed,
+         "note": "anthropogenic dams set to p=1; slope barriers retained"},
+        {"condition": "CE_slope_removed", "CE": CE_slope_removed,
+         "note": "natural slope barriers set to p=1; dams retained"},
+        {"condition": "CE_no_barriers", "CE": CE_nobar,
+         "note": "all passability = 1; distance-decay and thermal retained"},
+    ])
+    decom.to_csv(OUT_CSV_DECOM, index=False)
+
+    print("\n[5/6] Simulating interventions...")
+    # Removal restores the edge to its RESIDUAL passability, i.e. whatever the
+    # natural gradient still imposes, not to 1.0. Removing a dam does not remove
+    # the waterfall beneath it. Retrofit likewise cannot exceed the residual.
+    rows = []
+    for rank, (r, eid) in enumerate(zip(top, top_eids), start=1):
+        p_old   = r["p_edge"]
+        p_resid = r["p_slope"]
+        p_rm = p_resid
+        p_rt = min(p_resid, max(RETROFIT_P, r["p_height"]))
+        ce_rm = ce_under_modification(cache, n_ordered, {eid: (p_rm, p_old)})
+        ce_rt = ce_under_modification(cache, n_ordered, {eid: (p_rt, p_old)})
+        rows.append({
+            "rank": rank, "name": r["name"], "height_ft": r["height_ft"],
+            "p_height": r["p_height"], "p_edge": p_old, "p_slope": p_resid,
+            "RPI": r["RPI"],
+            "U_upstream": r["U_upstream"],
+            "C_coldwater_frac": r["C_coldwater_frac"],
+            "Theta_urgency": r["Theta_urgency"],
+            "CE_removal": ce_rm, "dCE_removal": ce_rm - CE_full,
+            "CE_retrofit": ce_rt, "dCE_retrofit": ce_rt - CE_full,
+        })
+    sim = pd.DataFrame(rows)
+
+    rho = sim["RPI"].corr(sim["dCE_removal"], method="spearman")
+    print(f"\n  Spearman(RPI, dCE_removal) across top {TOP_N_PRIORITIES}: {rho:.3f}")
+
+    cum_mod = {eid: (top[i]["p_slope"], top[i]["p_edge"])
+               for i, eid in enumerate(top_eids[:TOP_K_CUMULATIVE])}
+    CE_cum = ce_under_modification(cache, n_ordered, cum_mod)
+    print(f"  cumulative removal of top {TOP_K_CUMULATIVE}: "
+          f"CE {CE_full:.6g} -> {CE_cum:.6g}  (dCE {CE_cum - CE_full:+.6g})")
+    for i in range(TOP_K_CUMULATIVE):
+        print(f"    #{i+1} {top[i]['name']}")
+
+    # Null expectation: random draws of TOP_N_PRIORITIES dams from those NOT
+    # in the top set, each removed individually; report the mean dCE per draw.
+    pool = [dam_edge_index[(r["from_node"], r["to_node"])]
+            for r in rpi[TOP_N_PRIORITIES:]]
+    p_by_eid = {dam_edge_index[(r["from_node"], r["to_node"])]:
+                (r["p_slope"], r["p_edge"]) for r in rpi}
+    rng = np.random.RandomState(RANDOM_SEED)
+    null_means = []
+    if len(pool) >= TOP_N_PRIORITIES:
+        for _ in tqdm(range(N_NULL_DRAWS), desc="  null"):
+            draw = rng.choice(pool, TOP_N_PRIORITIES, replace=False)
+            ds = [ce_under_modification(cache, n_ordered,
+                                        {int(e): p_by_eid[int(e)]}) - CE_full
+                  for e in draw]
+            null_means.append(float(np.mean(ds)))
+        print(f"  null mean dCE: {np.mean(null_means):.6g}  "
+              f"[{np.percentile(null_means, 2.5):.6g}, "
+              f"{np.percentile(null_means, 97.5):.6g}]  "
+              f"(observed top-{TOP_N_PRIORITIES} mean "
+              f"{sim['dCE_removal'].mean():.6g})")
+    else:
+        print(f"  null skipped: only {len(pool)} dams outside the top set")
+
+    print("\n[6/6] HCI...")
+    hci_rows = []
+    if RUN_HCI:
+        nodes = list(G_main.nodes())
+        rs = np.random.RandomState(RANDOM_SEED)
+        hci_sample = (list(rs.choice(nodes, HCI_SAMPLE_SIZE, replace=False))
+                      if len(nodes) > HCI_SAMPLE_SIZE else nodes)
+        base_hci, n_used = mean_hci(G_main, node_temp_avg, hci_sample)
+        print(f"  baseline mean HCI = {base_hci:.4f}  (n = {n_used:,})")
+        hci_rows.append({"scenario": "baseline", "mean_HCI": base_hci,
+                         "dHCI": 0.0, "n": n_used})
+        for i in range(TOP_K_CUMULATIVE):
+            r = top[i]
+            ov = {(r["from_node"], r["to_node"]): r["p_slope"]}
+            h, n_used = mean_hci(G_main, node_temp_avg, hci_sample, ov)
+            print(f"  remove #{i+1} {r['name'][:30]:<30} mean HCI = {h:.4f} "
+                  f"({h - base_hci:+.4f})")
+            hci_rows.append({"scenario": f"remove_rank{i+1}:{r['name']}",
+                             "mean_HCI": h, "dHCI": h - base_hci, "n": n_used})
+        ov = {(top[i]["from_node"], top[i]["to_node"]): top[i]["p_slope"]
+              for i in range(TOP_K_CUMULATIVE)}
+        h, n_used = mean_hci(G_main, node_temp_avg, hci_sample, ov)
+        print(f"  cumulative removal of top {TOP_K_CUMULATIVE}: "
+              f"mean HCI = {h:.4f} ({h - base_hci:+.4f})")
+        hci_rows.append({"scenario": f"remove_top{TOP_K_CUMULATIVE}_cumulative",
+                         "mean_HCI": h, "dHCI": h - base_hci, "n": n_used})
+    else:
+        print("  skipped (RUN_HCI = False)")
+
+    sim.to_csv(OUT_CSV, index=False)
+    payload = {
+        "CE_full": CE_full, "CE_no_barriers": CE_nobar,
+        "CE_dams_removed": CE_dams_removed, "CE_slope_removed": CE_slope_removed,
+        "CE_cumulative_topK": CE_cum, "TOP_K_CUMULATIVE": TOP_K_CUMULATIVE,
+        "spearman_RPI_vs_dCE_removal": float(rho),
+        "observed_top_mean_dCE": float(sim["dCE_removal"].mean()),
+        "null_mean_dCE": float(np.mean(null_means)) if null_means else None,
+        "null_ci95": ([float(np.percentile(null_means, 2.5)),
+                       float(np.percentile(null_means, 97.5))]
+                      if null_means else None),
+        "n_null_draws": len(null_means),
+        "retrofit_p": RETROFIT_P,
+        "pairwise_sample_size": len(pair_nodes),
+        "ordered_pairs": int(n_ordered),
+        "connected_pairs": int(n_connected),
+        "lambda_km": DISPERSAL_SCALE_LAMBDA,
+        "n_dams_snapped": len(dam_records),
+        "n_dams_ranked": len(rpi),
+        "n_slope_barriers": int(n_slope),
+        "top_barriers": rows,
+        "hci": hci_rows,
+        "script": "rpi_intervention_simulation.py",
+        "generated_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    with open(OUT_JSON, "w") as f:
+        json.dump(payload, f, indent=2)
+
+    print(f"\n  Wrote {OUT_CSV}")
+    print(f"  Wrote {OUT_CSV_DECOM}")
+    print(f"  Wrote {OUT_JSON}")
+    print(f"  Total time: {time.time() - t0:.1f}s")
+    print("\n  Compare every value above against the manuscript yourself;")
+    print("  no manuscript values are stored or asserted by this script.")
+
+
+if __name__ == "__main__":
+    main()

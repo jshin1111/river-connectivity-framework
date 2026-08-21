@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+
+
+import os
+import numpy as np
+import pandas as pd
+import geopandas as gpd
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+
+# =============================================================================
+# CONFIG
+# =============================================================================
+BASE = "/gpfs/home/s258630/R/Node and edge/input"
+
+PROXY_SOURCE_CSV = os.path.join(BASE, "full_hu4_1401_with_coords.csv")
+NORWEST_SHP      = os.path.join(BASE, "Norwest temp model result", "S_USA.NorWeST_PredictedStreams.shp")
+NORWEST_TEMP_COL = "S1_93_11"
+
+OUT_DIR   = "/gpfs/home/s258630/R/Node and edge/output"
+OUT_TABLE = os.path.join(OUT_DIR, "temp_validation_table.csv")
+OUT_CONF  = os.path.join(OUT_DIR, "temp_confusion_matrix.csv")
+FIG_BASE  = os.path.join(OUT_DIR, "FigureS1_temperature_comparison")   # .png/.pdf appended
+
+# Temperature model constants -- MUST match the Figure 1 script
+BASE_TEMP_AT_1500M = 18.0
+TEMP_LAPSE_RATE    = 6.5e-3
+TEMP_CLIP_MIN, TEMP_CLIP_MAX = 2.0, 30.0
+
+THRESHOLD_C       = 20.0       # coldwater if T <= THRESHOLD_C
+SNAP_DISTANCE_M   = 1000       # max point-to-line snap (NorWeST 1:100k is coarser than HR)
+BBOX_BUFFER_DEG   = 0.05       # pad around proxy extent before clipping NorWeST
+WORK_CRS          = "EPSG:5070"
+NORWEST_VALID_MIN = -5.0       # drops -9999 NoData, keeps genuine sub-zero reaches
+NORWEST_VALID_MAX = 40.0
+
+FIG_STYLE = "hexbin"           # "hexbin" (best for ~120k pts) or "scatter"
+SAVE_FIG  = True
+DPI       = 300
+FS_AXIS, FS_TICK, FS_ANNOT, FS_LEG = 14, 12, 11, 11
+
+# =============================================================================
+# Proxy temperatures (reproduces Figure 6)
+# =============================================================================
+def resolve_column(df, canonical, aliases):
+    cols = {c.strip().strip("\ufeff").lower(): c for c in df.columns}
+    if canonical.lower() in cols:
+        return cols[canonical.lower()]
+    for a in aliases:
+        if a.lower() in cols:
+            return cols[a.lower()]
+    return None
+
+
+PROXY_ALIASES = {
+    "start_lon":  ["Start_Lon", "START_LON", "startlon", "from_lon", "FROM_LON"],
+    "start_lat":  ["Start_Lat", "START_LAT", "startlat", "from_lat", "FROM_LAT"],
+    "end_lon":    ["End_Lon",   "END_LON",   "endlon",   "to_lon",   "TO_LON"],
+    "end_lat":    ["End_Lat",   "END_LAT",   "endlat",   "to_lat",   "TO_LAT"],
+    "totdasqkm":  ["TotDASqKm", "TOTDASQKM", "tot_da_sq_km"],
+    "maxelevsmo": ["MaxElevSmo", "MAXELEVSMO", "max_elev_smo", "MAXELEVRAW"],
+    "minelevsmo": ["MinElevSmo", "MINELEVSMO", "min_elev_smo", "MINELEVRAW"],
+}
+
+
+def estimate_stream_temperature(elev_m, da_km2):
+    return (BASE_TEMP_AT_1500M
+            - TEMP_LAPSE_RATE * (elev_m - 1500.0)
+            + 1.5 * np.log10(da_km2 + 1.0))
+
+
+def load_proxy_points():
+    if not os.path.isfile(PROXY_SOURCE_CSV):
+        raise FileNotFoundError(f"Proxy source not found: {PROXY_SOURCE_CSV}")
+    df = pd.read_csv(PROXY_SOURCE_CSV, encoding="utf-8-sig")
+    r = {k: resolve_column(df, k, v) for k, v in PROXY_ALIASES.items()}
+    missing = [k for k, v in r.items() if v is None]
+    if missing:
+        raise KeyError(f"Missing column(s) {missing} in {PROXY_SOURCE_CSV}. "
+                       f"Available: {sorted(df.columns.tolist())}")
+
+    max_e = pd.to_numeric(df[r["maxelevsmo"]], errors="coerce") / 100.0
+    min_e = pd.to_numeric(df[r["minelevsmo"]], errors="coerce") / 100.0
+    max_e[max_e < 0] = np.nan
+    min_e[min_e < 0] = np.nan
+    mean_elev = (max_e + min_e) / 2.0
+
+    da = pd.to_numeric(df[r["totdasqkm"]], errors="coerce")
+    da[da < 0] = np.nan
+
+    temp = estimate_stream_temperature(mean_elev, da).clip(TEMP_CLIP_MIN, TEMP_CLIP_MAX)
+    mid_lon = (pd.to_numeric(df[r["start_lon"]], errors="coerce")
+               + pd.to_numeric(df[r["end_lon"]], errors="coerce")) / 2.0
+    mid_lat = (pd.to_numeric(df[r["start_lat"]], errors="coerce")
+               + pd.to_numeric(df[r["end_lat"]], errors="coerce")) / 2.0
+
+    out = pd.DataFrame({"proxy": temp, "mid_lon": mid_lon, "mid_lat": mid_lat}).dropna()
+    gdf = gpd.GeoDataFrame(out, geometry=gpd.points_from_xy(out["mid_lon"], out["mid_lat"]),
+                           crs="EPSG:4326")
+    print(f"  proxy reaches: {len(gdf):,}  |  range {gdf['proxy'].min():.1f}-"
+          f"{gdf['proxy'].max():.1f} C  |  mean {gdf['proxy'].mean():.1f} C  |  "
+          f"coldwater {100*np.mean(gdf['proxy'] <= THRESHOLD_C):.1f}%")
+    return gdf
+
+
+# =============================================================================
+# NorWeST lines
+# =============================================================================
+def load_norwest_clip(proxy_gdf):
+    if not os.path.isfile(NORWEST_SHP):
+        raise FileNotFoundError(f"NorWeST shapefile not found: {NORWEST_SHP}")
+    print("  reading NorWeST PredictedStreams (full western U.S.; takes a moment)...")
+    nw = gpd.read_file(NORWEST_SHP)
+    if NORWEST_TEMP_COL not in nw.columns:
+        raise KeyError(f"'{NORWEST_TEMP_COL}' not in NorWeST file. "
+                       f"Available: {sorted(nw.columns.tolist())}")
+    nw = nw.to_crs("EPSG:4326")
+    minx, miny, maxx, maxy = proxy_gdf.total_bounds
+    b = BBOX_BUFFER_DEG
+    nw = nw.cx[minx - b: maxx + b, miny - b: maxy + b]
+    nw = nw[[NORWEST_TEMP_COL, "geometry"]].rename(columns={NORWEST_TEMP_COL: "norwest"})
+    nw["norwest"] = pd.to_numeric(nw["norwest"], errors="coerce")
+    n0 = len(nw)
+    nw = nw[(nw["norwest"] > NORWEST_VALID_MIN) & (nw["norwest"] < NORWEST_VALID_MAX)]
+    nw = nw.dropna(subset=["norwest"])
+    print(f"  NorWeST segments after clip: {len(nw):,}  (dropped {n0-len(nw):,} NoData/out-of-range)")
+    return nw
+
+
+# =============================================================================
+# Metrics
+# =============================================================================
+def goodness_of_fit(proxy, norwest):
+    resid = proxy - norwest
+    r = np.corrcoef(proxy, norwest)[0, 1]
+    return {"n": len(proxy), "R2": float(r ** 2),
+            "RMSE": float(np.sqrt(np.mean(resid ** 2))),
+            "MAE": float(np.mean(np.abs(resid))),
+            "BIAS": float(np.mean(resid))}
+
+
+def classification(proxy, norwest, thr):
+    p_cw, n_cw = proxy <= thr, norwest <= thr
+    a = int(np.sum(p_cw & n_cw)); b = int(np.sum(p_cw & ~n_cw))
+    c = int(np.sum(~p_cw & n_cw)); d = int(np.sum(~p_cw & ~n_cw))
+    total = a + b + c + d
+    acc = 100.0 * (a + d) / total
+    sens = 100.0 * a / (a + c) if (a + c) else float("nan")
+    spec = 100.0 * d / (b + d) if (b + d) else float("nan")
+    bal = float(np.nanmean([sens, spec]))
+    po = (a + d) / total
+    pe = ((a + b) / total) * ((a + c) / total) + ((c + d) / total) * ((b + d) / total)
+    kappa = (po - pe) / (1 - pe) if (1 - pe) != 0 else float("nan")
+    return {"a": a, "b": b, "c": c, "d": d,
+            "ACC": acc, "SENS": sens, "SPEC": spec, "BAL": bal, "KAPPA": kappa}
+
+
+# =============================================================================
+# Figure S1
+# =============================================================================
+def make_figure(proxy, norwest, gof, thr):
+    lo = float(min(proxy.min(), norwest.min())); hi = float(max(proxy.max(), norwest.max()))
+    pad = 0.03 * (hi - lo); lims = (lo - pad, hi + pad)
+    mpl.rcParams.update({"font.family": "sans-serif", "axes.linewidth": 1.0})
+    fig, ax = plt.subplots(figsize=(5.6, 5.6))
+
+    if FIG_STYLE == "hexbin":
+        hb = ax.hexbin(norwest, proxy, gridsize=70, mincnt=1, cmap="viridis", linewidths=0.0)
+        cb = fig.colorbar(hb, ax=ax, shrink=0.82, pad=0.02)
+        cb.set_label("Number of reaches", fontsize=FS_ANNOT)
+        cb.ax.tick_params(labelsize=FS_TICK - 1)
+    else:
+        ax.scatter(norwest, proxy, s=4, alpha=0.12, edgecolors="none",
+                   color="#2c6fbb", rasterized=True)
+
+    ax.plot(lims, lims, ls="--", lw=1.3, color="0.2", label="1:1 line", zorder=6)
+    ax.axvline(thr, ls=":", lw=1.1, color="#c0392b", zorder=5)
+    ax.axhline(thr, ls=":", lw=1.1, color="#c0392b", zorder=5)
+    ax.set_xlim(lims); ax.set_ylim(lims); ax.set_aspect("equal", adjustable="box")
+    ax.set_xlabel("NorWeST August mean temperature (\u00b0C)", fontsize=FS_AXIS)
+    ax.set_ylabel("Proxy-estimated temperature (\u00b0C)", fontsize=FS_AXIS)
+    ax.tick_params(labelsize=FS_TICK)
+    box = (f"n = {gof['n']:,}\n$R^2$ = {gof['R2']:.2f}\n"
+           f"RMSE = {gof['RMSE']:.1f} \u00b0C\nbias = {gof['BIAS']:+.1f} \u00b0C")
+    ax.text(0.04, 0.96, box, transform=ax.transAxes, va="top", ha="left", fontsize=FS_ANNOT,
+            bbox=dict(boxstyle="round,pad=0.4", fc="white", ec="0.6", alpha=0.92))
+    ax.legend(loc="lower right", frameon=False, fontsize=FS_LEG)
+    plt.tight_layout()
+    if SAVE_FIG:
+        fig.savefig(FIG_BASE + ".png", dpi=DPI, bbox_inches="tight", facecolor="white")
+        fig.savefig(FIG_BASE + ".pdf", bbox_inches="tight", facecolor="white")
+        print(f"  saved {FIG_BASE}.png and .pdf")
+    plt.show()
+
+
+# =============================================================================
+# Main
+# =============================================================================
+def main():
+    print("=" * 64)
+    print("R1.1 temperature validation: proxy vs NorWeST (S1_93_11)")
+    print("=" * 64)
+
+    print("\n[1/5] Recomputing proxy temperatures (reproduces Figure 6)...")
+    proxy_pts = load_proxy_points()
+
+    print("\n[2/5] Loading + clipping NorWeST...")
+    nw_lines = load_norwest_clip(proxy_pts)
+
+    print("\n[3/5] Snapping reaches to nearest NorWeST line...")
+    p = proxy_pts.to_crs(WORK_CRS); n = nw_lines.to_crs(WORK_CRS)
+    joined = gpd.sjoin_nearest(p[["proxy", "geometry"]], n, how="inner",
+                               max_distance=SNAP_DISTANCE_M, distance_col="snap_m")
+    joined = joined.sort_values("snap_m").groupby(level=0).first()
+    frac = len(joined) / len(proxy_pts)
+    print(f"  matched {len(joined):,} / {len(proxy_pts):,} ({frac:.1%}); "
+          f"median snap {joined['snap_m'].median():.0f} m")
+    if frac < 0.5:
+        print("  WARNING: low coverage; raise SNAP_DISTANCE_M or check the clip.")
+
+    pv = joined["proxy"].to_numpy(float)
+    nv = joined["norwest"].to_numpy(float)
+
+    print("\n[4/5] Computing metrics...")
+    gof = goodness_of_fit(pv, nv)
+    cm = classification(pv, nv, THRESHOLD_C)
+    cw = 100.0 * np.mean(nv <= THRESHOLD_C)
+    if cw >= 90:
+        print(f"  NOTE: {cw:.1f}% of matched reaches are coldwater in NorWeST -> "
+              f"report SPECIFICITY and BALANCED ACCURACY, not raw accuracy.")
+
+    rows = [
+        ("n (matched reaches)",                       f"{gof['n']:,}"),
+        ("Pearson R\u00b2",                           f"{gof['R2']:.2f}"),
+        ("RMSE (\u00b0C)",                            f"{gof['RMSE']:.1f}"),
+        ("MAE (\u00b0C)",                             f"{gof['MAE']:.1f}"),
+        ("Mean bias (\u00b0C, proxy \u2212 NorWeST)", f"{gof['BIAS']:+.1f}"),
+        (f"Accuracy at {THRESHOLD_C:.0f} \u00b0C (%)", f"{cm['ACC']:.1f}"),
+        ("Coldwater sensitivity (%)",                 f"{cm['SENS']:.1f}"),
+        ("Warmwater specificity (%)",                 f"{cm['SPEC']:.1f}"),
+        ("Balanced accuracy (%)",                     f"{cm['BAL']:.1f}"),
+        ("Cohen\u2019s \u03ba",                       f"{cm['KAPPA']:.2f}"),
+    ]
+    table = pd.DataFrame(rows, columns=["Metric", "Value"])
+    os.makedirs(OUT_DIR, exist_ok=True)
+    table.to_csv(OUT_TABLE, index=False)
+    conf = pd.DataFrame(
+        [[cm["a"], cm["b"]], [cm["c"], cm["d"]]],
+        index=[f"Proxy \u2264{THRESHOLD_C:.0f} \u00b0C", f"Proxy >{THRESHOLD_C:.0f} \u00b0C"],
+        columns=[f"NorWeST \u2264{THRESHOLD_C:.0f} \u00b0C", f"NorWeST >{THRESHOLD_C:.0f} \u00b0C"])
+    conf.to_csv(OUT_CONF)
+
+    print("\n" + "=" * 64)
+    print(table.to_string(index=False))
+    print("\nConfusion matrix at {:.0f} \u00b0C:".format(THRESHOLD_C))
+    print(conf.to_string())
+    print(f"\nWritten: {OUT_TABLE}\n         {OUT_CONF}")
+
+    print("\n[5/5] Building Figure S1...")
+    make_figure(pv, nv, gof, THRESHOLD_C)
+
+
+if __name__ == "__main__":
+    main()
